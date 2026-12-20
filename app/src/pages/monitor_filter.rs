@@ -16,7 +16,7 @@ use crate::ui::{self, Size, TipExt as _, Tone};
 use crate::zoom::px;
 
 /// The launchpads offered, as the tape names them, and as traders do.
-pub const LAUNCHPADS: [(&str, &str); 12] = [
+pub const LAUNCHPADS: &[(&str, &str)] = &[
     ("Pumpfun", "Pump.fun"),
     ("Mayhem", "Mayhem"),
     ("LetsBonk", "Bonk"),
@@ -29,6 +29,41 @@ pub const LAUNCHPADS: [(&str, &str); 12] = [
     ("Boopfun", "Boop.fun"),
     ("RaydiumLaunchpad", "LaunchLab"),
     ("MeteoraDBC", "Dynamic BC"),
+    ("Bonkers", "Bonkers"),
+    ("StonkFun", "StonkFun"),
+    ("Float", "Float"),
+    ("RingsLaunch", "Rings"),
+    ("Basket", "Basket"),
+    ("Onlymeme", "only.meme"),
+    ("Bond", "Bond"),
+    ("MachineFun", "Machine.fun"),
+    ("PvE", "PvE"),
+    ("Tendies", "Tendies"),
+    ("Noah", "Noah"),
+    ("Memehub", "Memehub"),
+    ("Steady", "Steady"),
+    ("MethMarkets", "Meth Markets"),
+    ("Slwppad", "Slwppad"),
+    ("HigherFun", "Higher.fun"),
+    ("MemeLand", "MemeLand"),
+    ("TechFun", "Tech.fun"),
+    ("Commodities", "Commodities"),
+    ("Charm", "Charm"),
+    ("Axis", "Axis"),
+    ("Protocol404", "404 Protocol"),
+    ("LaunchOnRise", "Launch on Rise"),
+    ("Coinbarrel", "Coinbarrel"),
+    ("Coded", "Coded"),
+    ("Etchy", "Etchy"),
+    ("Hold", "Hold"),
+    ("Leash", "Leash"),
+    ("TRiX", "TRiX"),
+    ("Surge", "Surge"),
+    ("Swarms", "Swarms"),
+    ("AmericaFun", "America.fun"),
+    ("Comet", "Comet"),
+    ("Nyraa", "Nyraa"),
+    ("Rise", "Rise"),
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

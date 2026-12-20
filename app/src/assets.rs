@@ -65,51 +65,120 @@ pub fn path(name: &str) -> SharedString {
     format!("app/{name}.svg").into()
 }
 
-/// The launchpads' icons, 64 px a side, by file. Mayhem's is Pump.fun's
-/// pill in red.
-const LAUNCHPADS: [(&str, ImageFormat, &[u8]); 11] = [
-    ("pump", ImageFormat::Png, include_bytes!("../assets/launchpads/pump.png")),
-    ("mayhem", ImageFormat::Png, include_bytes!("../assets/launchpads/mayhem.png")),
-    ("bonk", ImageFormat::Png, include_bytes!("../assets/launchpads/bonk.png")),
-    ("bags", ImageFormat::Png, include_bytes!("../assets/launchpads/bags.png")),
-    ("jupiter", ImageFormat::Png, include_bytes!("../assets/launchpads/jupiter.png")),
-    ("moonshot", ImageFormat::Png, include_bytes!("../assets/launchpads/moonshot.png")),
-    ("moonit", ImageFormat::Png, include_bytes!("../assets/launchpads/moonit.png")),
-    ("heaven", ImageFormat::Png, include_bytes!("../assets/launchpads/heaven.png")),
-    ("boop", ImageFormat::Png, include_bytes!("../assets/launchpads/boop.png")),
-    ("raydium", ImageFormat::Png, include_bytes!("../assets/launchpads/raydium.png")),
-    ("meteora", ImageFormat::Svg, include_bytes!("../assets/launchpads/meteora.svg")),
+/// The launchpads' icons, 64 px a side, by file, and whether each is a
+/// tile, to be cut round, rather than a mark drawn on nothing. Mayhem's is
+/// Pump.fun's pill in red; Bonkers runs on LetsBonk's and the coins that
+/// leave LaunchLab for Raydium's CPMM keep Raydium's.
+const LAUNCHPADS: &[(&str, ImageFormat, bool, &[u8])] = &[
+    ("pump", ImageFormat::Png, false, include_bytes!("../assets/launchpads/pump.png")),
+    ("mayhem", ImageFormat::Png, false, include_bytes!("../assets/launchpads/mayhem.png")),
+    ("bonk", ImageFormat::Png, true, include_bytes!("../assets/launchpads/bonk.png")),
+    ("bags", ImageFormat::Png, true, include_bytes!("../assets/launchpads/bags.png")),
+    ("jupiter", ImageFormat::Png, true, include_bytes!("../assets/launchpads/jupiter.png")),
+    ("moonshot", ImageFormat::Png, true, include_bytes!("../assets/launchpads/moonshot.png")),
+    ("moonit", ImageFormat::Png, true, include_bytes!("../assets/launchpads/moonit.png")),
+    ("heaven", ImageFormat::Png, true, include_bytes!("../assets/launchpads/heaven.png")),
+    ("boop", ImageFormat::Png, true, include_bytes!("../assets/launchpads/boop.png")),
+    ("raydium", ImageFormat::Png, false, include_bytes!("../assets/launchpads/raydium.png")),
+    ("rise", ImageFormat::Png, true, include_bytes!("../assets/launchpads/rise.png")),
+    ("stonkfun", ImageFormat::Png, true, include_bytes!("../assets/launchpads/stonkfun.png")),
+    ("float", ImageFormat::Png, true, include_bytes!("../assets/launchpads/float.png")),
+    ("onlymeme", ImageFormat::Png, true, include_bytes!("../assets/launchpads/onlymeme.png")),
+    ("bond", ImageFormat::Png, true, include_bytes!("../assets/launchpads/bond.png")),
+    ("machinefun", ImageFormat::Png, true, include_bytes!("../assets/launchpads/machinefun.png")),
+    ("pve", ImageFormat::Png, false, include_bytes!("../assets/launchpads/pve.png")),
+    ("tendies", ImageFormat::Png, true, include_bytes!("../assets/launchpads/tendies.png")),
+    ("noah", ImageFormat::Png, true, include_bytes!("../assets/launchpads/noah.png")),
+    ("memehub", ImageFormat::Png, false, include_bytes!("../assets/launchpads/memehub.png")),
+    ("steady", ImageFormat::Png, true, include_bytes!("../assets/launchpads/steady.png")),
+    ("meth", ImageFormat::Png, true, include_bytes!("../assets/launchpads/meth.png")),
+    ("techfun", ImageFormat::Png, true, include_bytes!("../assets/launchpads/techfun.png")),
+    ("charm", ImageFormat::Png, false, include_bytes!("../assets/launchpads/charm.png")),
+    ("axis", ImageFormat::Png, true, include_bytes!("../assets/launchpads/axis.png")),
+    ("protocol404", ImageFormat::Png, true, include_bytes!("../assets/launchpads/protocol404.png")),
+    ("coinbarrel", ImageFormat::Png, true, include_bytes!("../assets/launchpads/coinbarrel.png")),
+    ("etchy", ImageFormat::Png, false, include_bytes!("../assets/launchpads/etchy.png")),
+    ("leash", ImageFormat::Png, true, include_bytes!("../assets/launchpads/leash.png")),
+    ("higherfun", ImageFormat::Png, false, include_bytes!("../assets/launchpads/higherfun.png")),
+    ("comet", ImageFormat::Png, true, include_bytes!("../assets/launchpads/comet.png")),
+    ("nyraa", ImageFormat::Png, true, include_bytes!("../assets/launchpads/nyraa.png")),
+    ("swarms", ImageFormat::Png, true, include_bytes!("../assets/launchpads/swarms.png")),
+    ("americafun", ImageFormat::Png, false, include_bytes!("../assets/launchpads/americafun.png")),
+    ("trix", ImageFormat::Png, true, include_bytes!("../assets/launchpads/trix.png")),
+    ("surge", ImageFormat::Png, false, include_bytes!("../assets/launchpads/surge.png")),
+    ("memeland", ImageFormat::Png, true, include_bytes!("../assets/launchpads/memeland.png")),
+    ("commodities", ImageFormat::Png, true, include_bytes!("../assets/launchpads/commodities.png")),
+    ("meteora", ImageFormat::Svg, false, include_bytes!("../assets/launchpads/meteora.svg")),
+    ("rings", ImageFormat::Svg, false, include_bytes!("../assets/launchpads/rings.svg")),
+    ("basket", ImageFormat::Svg, true, include_bytes!("../assets/launchpads/basket.svg")),
+    ("launchonrise", ImageFormat::Svg, false, include_bytes!("../assets/launchpads/launchonrise.svg")),
+    ("hold", ImageFormat::Svg, true, include_bytes!("../assets/launchpads/hold.svg")),
 ];
 
 static LAUNCHPAD_IMAGES: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
 
-/// A launchpad's icon, by the name the tape gives it, and whether it is a
-/// tile, to be cut round, rather than a mark drawn on nothing; made once,
-/// kept for the run.
-pub fn launchpad(platform: &str) -> Option<(Arc<Image>, bool)> {
-    let file = match platform {
+/// The file of a launchpad's icon, by the name the tape gives it.
+fn launchpad_file(platform: &str) -> Option<&'static str> {
+    Some(match platform {
         "Pumpfun" | "Pumpswap" => "pump",
         "Mayhem" => "mayhem",
-        "LetsBonk" => "bonk",
+        "LetsBonk" | "Bonkers" => "bonk",
         "Bags" => "bags",
         "JupiterStudio" => "jupiter",
         "Moonshot" => "moonshot",
         "Moonit" => "moonit",
         "Heaven" => "heaven",
         "Boopfun" => "boop",
-        "RaydiumLaunchpad" => "raydium",
+        "RaydiumLaunchpad" | "RaydiumCPMM" => "raydium",
         "MeteoraDBC" | "MeteoraDammV2" => "meteora",
+        "Rise" => "rise",
+        "StonkFun" => "stonkfun",
+        "Float" => "float",
+        "RingsLaunch" => "rings",
+        "Basket" => "basket",
+        "Onlymeme" => "onlymeme",
+        "Bond" => "bond",
+        "MachineFun" => "machinefun",
+        "PvE" => "pve",
+        "Tendies" => "tendies",
+        "Noah" => "noah",
+        "Memehub" => "memehub",
+        "Steady" => "steady",
+        "MethMarkets" => "meth",
+        "HigherFun" => "higherfun",
+        "MemeLand" => "memeland",
+        "TechFun" => "techfun",
+        "Commodities" => "commodities",
+        "Charm" => "charm",
+        "Axis" => "axis",
+        "Protocol404" => "protocol404",
+        "LaunchOnRise" => "launchonrise",
+        "Coinbarrel" => "coinbarrel",
+        "Etchy" => "etchy",
+        "Hold" => "hold",
+        "Leash" => "leash",
+        "TRiX" => "trix",
+        "Surge" => "surge",
+        "Swarms" => "swarms",
+        "AmericaFun" => "americafun",
+        "Comet" => "comet",
+        "Nyraa" => "nyraa",
         _ => return None,
-    };
+    })
+}
+
+/// A launchpad's icon, by the name the tape gives it, and whether it is a
+/// tile, to be cut round; made once, kept for the run.
+pub fn launchpad(platform: &str) -> Option<(Arc<Image>, bool)> {
+    let file = launchpad_file(platform)?;
     let images = LAUNCHPAD_IMAGES.get_or_init(|| {
         LAUNCHPADS
             .iter()
-            .map(|(_, format, bytes)| Arc::new(Image::from_bytes(*format, bytes.to_vec())))
+            .map(|(_, format, _, bytes)| Arc::new(Image::from_bytes(*format, bytes.to_vec())))
             .collect()
     });
-    let at = LAUNCHPADS.iter().position(|(name, _, _)| *name == file)?;
-    let tile = !matches!(file, "pump" | "mayhem" | "raydium" | "meteora");
-    Some((Arc::clone(&images[at]), tile))
+    let at = LAUNCHPADS.iter().position(|(name, ..)| *name == file)?;
+    Some((Arc::clone(&images[at]), LAUNCHPADS[at].2))
 }
 
 static SOLANA_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
@@ -169,5 +238,60 @@ impl AssetSource for Assets {
             .collect();
         out.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{launchpad_file, LAUNCHPADS};
+    use crate::pages::monitor_filter;
+
+    /// Each icon is in the table once, is drawn, and is 64 px a side.
+    #[test]
+    fn every_launchpad_icon_is_bundled_and_drawn() {
+        for (k, (file, format, _, bytes)) in LAUNCHPADS.iter().enumerate() {
+            assert!(LAUNCHPADS[..k].iter().all(|(f, ..)| f != file), "{file} twice");
+            match format {
+                gpui_kit::ImageFormat::Png => {
+                    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).expect(file);
+                    assert_eq!((image.width(), image.height()), (64, 64), "{file}");
+                }
+                _ => assert!(std::str::from_utf8(bytes).is_ok_and(|s| s.contains("<svg")), "{file}"),
+            }
+        }
+    }
+
+    /// The tape's launchpads and venues find their icon, those without one
+    /// none; every icon bundled is someone's.
+    #[test]
+    fn the_tapes_launchpads_find_their_icon() {
+        for (platform, file) in [
+            ("Pumpfun", "pump"),
+            ("Pumpswap", "pump"),
+            ("Bonkers", "bonk"),
+            ("RaydiumCPMM", "raydium"),
+            ("StonkFun", "stonkfun"),
+            ("RingsLaunch", "rings"),
+            ("JupiterStudio", "jupiter"),
+            ("Comet", "comet"),
+            ("Rise", "rise"),
+        ] {
+            assert_eq!(launchpad_file(platform), Some(file), "{platform}");
+        }
+        assert_eq!(launchpad_file("Coded"), None, "no icon of its own: its first letter");
+        assert_eq!(launchpad_file(""), None);
+        for (platform, _) in monitor_filter::LAUNCHPADS {
+            if let Some(file) = launchpad_file(platform) {
+                assert!(LAUNCHPADS.iter().any(|(f, ..)| *f == file), "{platform}: {file} not bundled");
+            }
+        }
+        let named = monitor_filter::LAUNCHPADS
+            .iter()
+            .map(|(p, _)| *p)
+            .chain(["Pumpswap", "RaydiumCPMM", "MeteoraDammV2"]);
+        let used: Vec<_> = named.filter_map(launchpad_file).collect();
+        for (file, ..) in LAUNCHPADS {
+            assert!(used.contains(file), "{file} is no launchpad's");
+        }
     }
 }

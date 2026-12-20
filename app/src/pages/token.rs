@@ -1265,7 +1265,7 @@ impl Desk {
         if let Some(d) = deploy {
             facts = facts
                 .child(fact("Creator", self.wallet_link("fact-creator", &d.signer, p, cx).into_any_element()))
-                .child(fact("Launchpad", words(d.platform.clone())))
+                .child(fact("Launchpad", words(place(&d.platform).to_string())))
                 .child(fact("Launched", words(format!("{} ago", fmt::ago(d.time)))));
         }
         if let Some(pool) = state.and_then(|s| s.pool.clone()) {
@@ -1276,7 +1276,7 @@ impl Desk {
             words(match migration {
                 Some(mg) => format!(
                     "Migrated to {} · {} ago",
-                    mg.venue.clone().unwrap_or_else(|| mg.platform.clone()),
+                    place(mg.venue.as_deref().unwrap_or(&mg.platform)),
                     fmt::ago(mg.time)
                 ),
                 None if deploy.is_some() => "Bonding curve".into(),
@@ -1284,7 +1284,7 @@ impl Desk {
             }),
         ));
         if let Some(v) = state.and_then(|s| s.venue.clone()) {
-            facts = facts.child(fact("Last venue", words(v)));
+            facts = facts.child(fact("Last venue", words(place(&v).to_string())));
         }
         if let Some(d) = deploy.filter(|d| d.is_cashback || d.is_holder_reward) {
             let mut r = Vec::new();
