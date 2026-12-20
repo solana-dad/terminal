@@ -1,4 +1,4 @@
-# terminal
+# Daddy's terminal
 
 A desktop app to trade, track and manage Solana wallets. Native, in Rust
 ([GPUI](https://www.gpui.rs)), for Windows, macOS and Linux. Everything runs on
