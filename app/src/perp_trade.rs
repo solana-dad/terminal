@@ -965,12 +965,12 @@ impl Desk {
                     .gap(px(8.))
                     .tip(format!("{}\n{}", r.order, self.own_label(&r.wallet).unwrap_or_default()))
                     .child(
-                        h_flex()
+                        v_flex()
+                            .flex_1()
                             .min_w_0()
-                            .gap(px(6.))
-                            .child(div().min_w_0().truncate().text_color(p.text).child(r.what.clone()))
+                            .child(div().text_color(p.text).child(r.what.clone()))
                             // What its cancel's review will name.
-                            .child(div().flex_none().text_color(p.faint).child(fmt::short_str(&r.order))),
+                            .child(div().text_color(p.faint).child(fmt::short_str(&r.order))),
                     )
                     .child(
                         ui::button_sized(
