@@ -12,13 +12,15 @@
 //! signer holds the venue instruction to, read from its bytes with the
 //! venue's IDL (Jupiter Perps' `createIncreasePositionMarketRequest`,
 //! `createDecreasePositionMarketRequest`, `createDecreasePositionRequest2`,
-//! `closePositionRequest2`; GMTrade's `prepare_user`, `prepare_position`,
+//! `closePositionRequest3`; GMTrade's `prepare_user`, `prepare_position`,
 //! `create_order_v2`, `update_order_v2`, `close_order_v2`):
 //!
 //! - the wallet is the owner, and every account the venue pays into (the
 //!   receiver, the rent receiver, the account a decrease or a cancel pays
 //!   out to) is the wallet or the wallet's own token account of the mint
 //!   the instruction names;
+//! - a cancel, which pays back at once, names no account but the ones worked
+//!   out here from the wallet, the order and its mints;
 //! - the collateral is taken from the wallet's own token account;
 //! - no referral and no callback program: nobody else is named;
 //! - GMTrade's keeper fee (`execution_lamports`, held by the order and
@@ -32,7 +34,11 @@
 //! signs. Whether the price is fair is the venue's oracle's: the keeper
 //! fills at it, within the bound the order sets.
 
-use dad_token::address::{TOKEN_2022_PROGRAM as TOKEN_2022, TOKEN_PROGRAM as TOKEN};
+use dad_token::address::{
+    ASSOCIATED_TOKEN_PROGRAM as ATA_PROGRAM, SYSTEM_PROGRAM as SYSTEM, TOKEN_2022_PROGRAM as TOKEN_2022,
+    TOKEN_PROGRAM as TOKEN, WRAPPED_SOL_MINT as WSOL,
+};
+use dad_token::pda;
 use serde::Serialize;
 use solana_address::Address;
 
@@ -42,6 +48,18 @@ use crate::VaultError;
 pub const JUPITER_PERPS: Address = Address::from_str_const("PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu");
 pub const GMTRADE_STORE: Address = Address::from_str_const("Gmso1uvJnLbawvw7yezdfCDcPydwW2s2iqG3w6MDucLo");
 
+/// Jupiter's pool, and the custodies of its three markets (SOL, ETH, BTC): a
+/// long's collateral is its own market's, a short's is USDC's.
+const JUP_POOL: Address = Address::from_str_const("5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq");
+const JUP_CUSTODIES: [Address; 3] = [
+    Address::from_str_const("7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz"),
+    Address::from_str_const("AQCGyheWPLeo6Qp9WpYS9m3Qj479t7R636N9ey1rEjEn"),
+    Address::from_str_const("5Pv3gM9JrFFH883SWAhvJC9RPYmo8UNxuFtv5bMMALkm"),
+];
+const JUP_USDC_CUSTODY: Address = Address::from_str_const("G18jKKXQwBbrHeiK3C9MRXhkHsLHf7XgCSisykV46EZa");
+/// GMTrade's store account (its program keeps one per deployment).
+const GM_STORE_ACCOUNT: Address = Address::from_str_const("CTDLvGGXnoxvqLyTpGzdGLg9pD6JexKxKXSV8tqqo8bN");
+
 /// The most lamports a GMTrade order may hold for its keeper: 0.01 SOL,
 /// thirty times what `buildPerp` asks (300,000).
 pub const MAX_EXECUTION_LAMPORTS: u64 = 10_000_000;
@@ -50,7 +68,7 @@ pub const MAX_EXECUTION_LAMPORTS: u64 = 10_000_000;
 const JUP_INCREASE: [u8; 8] = [0xb8, 0x55, 0xc7, 0x18, 0x69, 0xab, 0x9c, 0x38];
 const JUP_DECREASE: [u8; 8] = [0x4a, 0xc6, 0xc3, 0x56, 0xc1, 0x63, 0x01, 0x4f];
 const JUP_DECREASE_2: [u8; 8] = [0x69, 0x40, 0xc9, 0x52, 0xfa, 0x0e, 0x6d, 0x4d];
-const JUP_CLOSE_REQUEST_2: [u8; 8] = [0x79, 0x44, 0xa2, 0x1c, 0xd8, 0x2f, 0xc8, 0x42];
+const JUP_CLOSE_REQUEST_3: [u8; 8] = [0x7a, 0x82, 0x21, 0x12, 0xd3, 0x2c, 0xa1, 0x3a];
 const GM_PREPARE_USER: [u8; 8] = [0xbe, 0xad, 0x8f, 0xc1, 0x8b, 0x50, 0xe7, 0x85];
 const GM_PREPARE_POSITION: [u8; 8] = [0xb2, 0xd7, 0x37, 0x5a, 0x89, 0x0f, 0x6c, 0x0f];
 const GM_CREATE_ORDER_V2: [u8; 8] = [0xc8, 0x9d, 0x03, 0xb6, 0x03, 0xa4, 0xa2, 0xf0];
@@ -282,6 +300,25 @@ impl Accounts<'_, '_> {
         Ok(())
     }
 
+    /// The instruction names exactly the accounts of `want`, in order. `None`
+    /// is the one its bytes do not say how to derive.
+    fn are(&self, want: &[(&str, Option<[u8; 32]>)]) -> Result<(), VaultError> {
+        if self.ix.accounts.len() != want.len() {
+            return Err(refuse(format!(
+                "it names {} accounts, where the venue's takes {}",
+                self.ix.accounts.len(),
+                want.len()
+            )));
+        }
+        for (j, (what, want)) in want.iter().enumerate() {
+            let k = self.key(j)?;
+            if let Some(want) = want.filter(|w| *w != k) {
+                return Err(refuse(format!("its {what} is {}, not {}", b58(&k), b58(&want))));
+            }
+        }
+        Ok(())
+    }
+
     fn own_or_absent(&self, j: usize, mint: usize, payer: &[u8; 32], what: &str) -> Result<(), VaultError> {
         if self.absent(j)? {
             return Ok(());
@@ -300,6 +337,33 @@ fn own_ata(owner: &[u8; 32], mint: &[u8; 32], account: &[u8; 32]) -> bool {
     [TOKEN, TOKEN_2022]
         .iter()
         .any(|tp| crate::venues::ata(&o, tp, &m) == Some(*account))
+}
+
+fn derived(seeds: &[&[u8]], program: &Address) -> Result<[u8; 32], VaultError> {
+    pda::find(seeds, program)
+        .map(|(k, _)| k.to_bytes())
+        .ok_or_else(|| refuse("an account of it has no address"))
+}
+
+/// `owner`'s associated account of `mint`, under the token program both
+/// venues use.
+fn token_account(owner: &[u8; 32], mint: &[u8; 32]) -> Result<[u8; 32], VaultError> {
+    crate::venues::ata(&Address::from(*owner), &TOKEN, &Address::from(*mint))
+        .ok_or_else(|| refuse("an account of it has no address"))
+}
+
+/// The custody of the Jupiter market `position` is the wallet's own on.
+fn jupiter_custody(payer: &[u8; 32], position: &[u8; 32]) -> Result<[u8; 32], VaultError> {
+    for custody in &JUP_CUSTODIES {
+        for (collateral, side) in [(custody, 1u8), (&JUP_USDC_CUSTODY, 2)] {
+            let seeds: [&[u8]; 6] =
+                [b"position", payer, JUP_POOL.as_ref(), custody.as_ref(), collateral.as_ref(), &[side]];
+            if derived(&seeds, &JUPITER_PERPS)? == *position {
+                return Ok(custody.to_bytes());
+            }
+        }
+    }
+    Err(refuse(format!("its position {} is not this wallet's", b58(position))))
 }
 
 /// USD with 20 decimals as USD with 6.
@@ -439,16 +503,31 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 ..order(action, 11, 5, 4)?
             }))
         }
-        // keeper (absent), owner, ownerAta, pool, positionRequest,
-        // positionRequestAta, position, mint, ...
-        JUP_CLOSE_REQUEST_2 => {
-            if !a.absent(0)? {
-                a.must_be(0, payer, "keeper")?;
-            }
-            a.must_be(1, payer, "owner")?;
-            a.own_or_absent(2, 7, payer, "refund account")?;
+        JUP_CLOSE_REQUEST_3 => {
             p.end()?;
-            Ok(Read::Order(order(PerpAction::Cancel, 7, 4, 6)?))
+            let (request, position, mint) = (a.key(4)?, a.key(6)?, a.key(8)?);
+            let custody = jupiter_custody(payer, &position)?;
+            let absent = Some(a.program);
+            a.are(&[
+                ("keeper", absent),
+                ("owner", Some(*payer)),
+                ("refund account", Some(token_account(payer, &mint)?)),
+                ("pool", Some(JUP_POOL.to_bytes())),
+                // The request keeps its owner, whom the program compares; its
+                // token account below is the one the refund leaves.
+                ("request", None),
+                ("request's token account", Some(token_account(&request, &mint)?)),
+                ("position", Some(position)),
+                ("custody", Some(custody)),
+                ("mint", Some(mint)),
+                ("token program", Some(TOKEN.to_bytes())),
+                ("system program", Some(SYSTEM.to_bytes())),
+                ("token account program", Some(ATA_PROGRAM.to_bytes())),
+                ("dispensing custody", absent),
+                ("event authority", Some(derived(&[b"__event_authority"], &JUPITER_PERPS)?)),
+                ("program", absent),
+            ])?;
+            Ok(Read::Order(order(PerpAction::Cancel, 8, 4, 6)?))
         }
         d => Err(refuse(format!(
             "it is Jupiter Perps instruction {}, which this signer does not sign",
@@ -562,19 +641,52 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 position: None,
             }))
         }
-        // executor, store, store_wallet, owner, receiver, rent_receiver,
-        // user, referrer_user, order, four tokens, four escrows, the four
-        // accounts they are paid back to, ..., callback_authority,
-        // callback_program, ...
         GM_CLOSE_ORDER_V2 => {
-            a.must_be(0, payer, "executor")?;
-            a.must_be(3, payer, "owner")?;
-            a.must_be(4, payer, "receiver")?;
-            a.must_be(5, payer, "rent receiver")?;
-            for (j, mint) in (17..21).zip(9..13) {
-                a.own_or_absent(j, mint, payer, "refund account")?;
+            let order = a.key(8)?;
+            let store = GM_STORE_ACCOUNT.as_ref();
+            let (wallet, absent) = (Some(*payer), Some(a.program));
+            let mut want = vec![
+                ("executor", wallet),
+                ("store", Some(GM_STORE_ACCOUNT.to_bytes())),
+                ("store's wallet", Some(derived(&[b"store_wallet", store], &GMTRADE_STORE)?)),
+                ("owner", wallet),
+                ("receiver", wallet),
+                ("rent receiver", wallet),
+                ("user account", Some(derived(&[b"user", store, payer], &GMTRADE_STORE)?)),
+                ("referrer", absent),
+                // The order keeps its owner, whom the program compares; its
+                // escrows below are the ones the refund leaves.
+                ("order", None),
+            ];
+            // The initial collateral, the final output, the market's two
+            // tokens, each named or absent: the mints, the order's escrows,
+            // the accounts they are paid back to.
+            let mints = [a.key(9)?, a.key(10)?, a.key(11)?, a.key(12)?];
+            let of = |owner: &[u8; 32], mint: &[u8; 32]| {
+                if *mint == a.program { Ok(a.program) } else { token_account(owner, mint) }
+            };
+            want.extend(mints.map(|m| ("mint", Some(m))));
+            for m in &mints {
+                want.push(("escrow", Some(of(&order, m)?)));
             }
-            a.must_be_absent(25, "callback program")?;
+            for (j, m) in mints.iter().enumerate() {
+                // An order that gives SOL back unwrapped names the wallet
+                // itself for its initial collateral.
+                let unwrapped = j == 0 && *m == WSOL.to_bytes() && a.key(17)? == *payer;
+                want.push(("refund account", if unwrapped { wallet } else { Some(of(payer, m)?) }));
+            }
+            want.extend([
+                ("system program", Some(SYSTEM.to_bytes())),
+                ("token program", Some(TOKEN.to_bytes())),
+                ("token account program", Some(ATA_PROGRAM.to_bytes())),
+                ("callback authority", absent),
+                ("callback program", absent),
+                ("callback shared data", absent),
+                ("callback partitioned data", absent),
+                ("event authority", Some(derived(&[b"__event_authority"], &GMTRADE_STORE)?)),
+                ("program", absent),
+            ]);
+            a.are(&want)?;
             let reason = p.u32()? as usize;
             p.take(reason)?;
             p.end()?;
@@ -591,7 +703,7 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 trigger_above: None,
                 price_limit_e6: None,
                 execution_lamports: 0,
-                order: b58(&a.key(8)?),
+                order: b58(&order),
                 position: None,
             }))
         }
@@ -617,7 +729,7 @@ mod tests {
         assert_eq!(JUP_INCREASE, global("create_increase_position_market_request"));
         assert_eq!(JUP_DECREASE, global("create_decrease_position_market_request"));
         assert_eq!(JUP_DECREASE_2, global("create_decrease_position_request2"));
-        assert_eq!(JUP_CLOSE_REQUEST_2, global("close_position_request2"));
+        assert_eq!(JUP_CLOSE_REQUEST_3, global("close_position_request3"));
         assert_eq!(GM_PREPARE_USER, global("prepare_user"));
         assert_eq!(GM_PREPARE_POSITION, global("prepare_position"));
         assert_eq!(GM_CREATE_ORDER_V2, global("create_order_v2"));
@@ -626,13 +738,16 @@ mod tests {
     }
 
     use crate::sign::{inspect, Policy};
+    use crate::testing::unsigned_v0_wire;
     use base64::Engine as _;
+    use dad_tx::{AccountMeta, Instruction};
 
     const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
     const WSOL: &str = "So11111111111111111111111111111111111111112";
 
-    /// What `buildPerp` answered, mainnet, 2026-10-11: one build of every
-    /// operation of both venues.
+    /// What `buildPerp` answered, mainnet, 2026-12-25: every operation of both
+    /// venues, with an invented wallet, and the accounts that derive from it,
+    /// where the wallets it was asked for were.
     struct Build {
         name: String,
         wallet: [u8; 32],
@@ -670,6 +785,7 @@ mod tests {
         use PerpAction::*;
         let want = [
             ("jupiter_open", Increase),
+            ("jupiter_open_funded", Increase),
             ("gmtrade_open_funded", Increase),
             ("jupiter_close", Decrease),
             ("jupiter_deposit", AddCollateral),
@@ -682,8 +798,11 @@ mod tests {
             ("gmtrade_stop_loss", StopLoss),
             ("gmtrade_deposit", AddCollateral),
             ("gmtrade_withdraw", RemoveCollateral),
+            ("gmtrade_update", Update),
             ("jupiter_cancel", Cancel),
+            ("jupiter_cancel_sol", Cancel),
             ("gmtrade_cancel", Cancel),
+            ("gmtrade_cancel_sol", Cancel),
         ];
         assert_eq!(builds().len(), want.len());
         for b in builds() {
@@ -709,14 +828,22 @@ mod tests {
         assert_eq!((s.spend_mint.as_deref(), s.spend_max), (Some(WSOL), atoms));
         assert_eq!(s.venues, vec!["Jupiter Perps".to_string()]);
 
-        // Funded: the swap pays SOL for exactly the USDC the order takes.
+        // Funded: the venue's swap pays SOL for exactly the USDC the order
+        // takes, and no more than its most.
+        for name in ["jupiter_open_funded", "gmtrade_open_funded"] {
+            let b = build(name);
+            let s = inspect(&b.wallet, &b.wire, &Policy::default()).unwrap();
+            let o = s.perp.unwrap();
+            assert_eq!((s.spend_mint.as_deref(), s.receive_mint.as_deref(), o.mint.as_deref()), (Some(WSOL), Some(USDC), Some(USDC)));
+            assert_eq!(o.collateral_atoms, b.quote["collateralAmount"].as_str().unwrap().parse::<u64>().unwrap());
+            assert_eq!(s.receive_at_least, o.collateral_atoms);
+            assert_eq!((s.spend_min, s.venues.len()), (0, 2));
+            assert!(s.spend_max > 0);
+        }
         let b = build("gmtrade_open_funded");
         let s = inspect(&b.wallet, &b.wire, &Policy::default()).unwrap();
         let o = s.perp.clone().unwrap();
         assert_eq!(s.version, crate::sign::Version::V1);
-        assert_eq!((s.spend_mint.as_deref(), s.receive_mint.as_deref(), o.mint.as_deref()), (Some(WSOL), Some(USDC), Some(USDC)));
-        assert_eq!(o.collateral_atoms, b.quote["collateralAmount"].as_str().unwrap().parse::<u64>().unwrap());
-        assert!(s.receive_at_least >= o.collateral_atoms);
         assert_eq!(o.size_usd_e6, 20_000_000);
         assert_eq!(o.execution_lamports, 300_000);
         assert_eq!(s.venues.last().map(String::as_str), Some("GMTrade"));
@@ -778,6 +905,117 @@ mod tests {
         refused("gmtrade_limit", |b| repoint(b, 20), "callback program");
         refused("gmtrade_cancel", |b| repoint(b, 5), "rent receiver");
         refused("gmtrade_cancel", |b| repoint(b, 18), "refund account");
+    }
+
+    /// `b` with its instructions as `change` leaves them.
+    fn changed(b: &Build, change: impl FnOnce(&mut Vec<Instruction>)) -> Vec<u8> {
+        let tx = Wire::parse(&b.wire).unwrap();
+        let meta = |k: &[u8; 32]| AccountMeta::new(Address::from(*k), *k == b.wallet);
+        let mut ixs = tx
+            .instructions
+            .iter()
+            .map(|ix| Instruction {
+                program_id: Address::from(tx.keys[ix.program]),
+                accounts: (0..ix.accounts.len()).map(|j| meta(tx.account(ix, j).unwrap())).collect(),
+                data: ix.data.to_vec(),
+            })
+            .collect();
+        change(&mut ixs);
+        unsigned_v0_wire(&Address::from(b.wallet), &ixs, [7; 32]).unwrap()
+    }
+
+    fn is_order(ix: &Instruction) -> bool {
+        PerpVenue::of(&ix.program_id.to_bytes()).is_some() && ix.accounts.len() > 5
+    }
+
+    /// The funded fixtures buy their USDC on a PancakeSwap pool.
+    fn is_swap(ix: &Instruction) -> bool {
+        ix.program_id == Address::from_str_const("HpNfyc2Saw7RKkQd8nEL4khUcuPhQ7WwY1B2qjx8jxFq")
+    }
+
+    /// `key` for the `j`th account of the instruction `of` picks.
+    fn with_account(b: &Build, of: fn(&Instruction) -> bool, j: usize, key: &[u8; 32]) -> Vec<u8> {
+        changed(b, |ixs| ixs.iter_mut().find(|ix| of(ix)).unwrap().accounts[j] = AccountMeta::new(Address::from(*key), false))
+    }
+
+    fn stranger() -> [u8; 32] {
+        crate::keys::decode_address("B63AfSbthvDfR62VQ2pFG8k12c2nN7zztLgWKrRyALeH").unwrap()
+    }
+
+    #[test]
+    fn a_cancel_names_no_stranger_in_any_account() {
+        for name in ["jupiter_cancel", "jupiter_cancel_sol", "gmtrade_cancel", "gmtrade_cancel_sol"] {
+            let b = build(name);
+            inspect(&b.wallet, &changed(&b, |_| {}), &Policy::default()).unwrap();
+            let named = if name.starts_with("jupiter") { 15 } else { 30 };
+            for j in 0..named {
+                let read = inspect(&b.wallet, &with_account(&b, is_order, j, &stranger()), &Policy::default());
+                assert!(matches!(read, Err(VaultError::Refused(_))), "{name}, account {j}: {read:?}");
+            }
+            let one_more = changed(&b, |ixs| {
+                let order = ixs.iter_mut().find(|ix| is_order(ix)).unwrap();
+                assert_eq!(order.accounts.len(), named);
+                order.accounts.push(AccountMeta::new(Address::from(stranger()), false));
+            });
+            refused(name, |_| one_more, "where the venue's takes");
+        }
+    }
+
+    #[test]
+    fn a_cancel_gives_sol_back_to_the_wallet_and_a_token_to_its_account() {
+        // SOL unwrapped goes to the wallet itself; its wSOL account is as good.
+        let sol = build("gmtrade_cancel_sol");
+        let wallet = sol.wallet;
+        changed(&sol, |ixs| {
+            let close = ixs.iter().find(|ix| is_order(ix)).unwrap();
+            assert_eq!(close.accounts[17].pubkey.to_bytes(), wallet);
+        });
+        let wsol = token_account(&wallet, &super::WSOL.to_bytes()).unwrap();
+        inspect(&wallet, &with_account(&sol, is_order, 17, &wsol), &Policy::default()).unwrap();
+        // Of anything else the wallet is no account, nor in another place.
+        for j in 18..21 {
+            refused("gmtrade_cancel_sol", |b| with_account(b, is_order, j, &wallet), "refund account");
+        }
+        refused("gmtrade_cancel", |b| with_account(b, is_order, 17, &wallet), "refund account");
+        refused("jupiter_cancel_sol", |b| with_account(b, is_order, 2, &wallet), "refund account");
+    }
+
+    #[test]
+    fn a_funding_swap_is_the_wallets_into_exactly_the_collateral() {
+        for name in ["jupiter_open_funded", "gmtrade_open_funded"] {
+            let wsol = token_account(&build(name).wallet, &super::WSOL.to_bytes()).unwrap();
+            refused(name, |b| with_account(b, is_swap, 0, &stranger()), "another wallet's");
+            refused(name, |b| with_account(b, is_swap, 3, &stranger()), "account of SOL or USDC");
+            refused(name, |b| with_account(b, is_swap, 4, &stranger()), "account of the collateral");
+            refused(name, |b| with_account(b, is_swap, 4, &wsol), "account of the collateral");
+            let data = |at: usize, byte: u8| {
+                move |b: &Build| changed(b, |ixs| ixs.iter_mut().find(|ix| is_swap(ix)).unwrap().data[at] ^= byte)
+            };
+            refused(name, data(8, 1), "and the order takes");
+            // An exact input names no most that it pays.
+            refused(name, data(40, 1), "does not sign for");
+        }
+    }
+
+    #[test]
+    fn a_venue_is_called_directly_for_an_orders_collateral_alone() {
+        let place = |ixs: &[Instruction], is: fn(&Instruction) -> bool| ixs.iter().position(is).unwrap();
+        refused("jupiter_open_funded", |b| changed(b, |ixs| drop(ixs.remove(place(ixs, is_order)))), "directly");
+        refused("jupiter_open_funded", |b| changed(b, |ixs| {
+            let (swap, order) = (place(ixs, is_swap), place(ixs, is_order));
+            ixs.swap(swap, order);
+        }), "out of place");
+        refused("jupiter_open_funded", |b| changed(b, |ixs| {
+            let swap = place(ixs, is_swap);
+            ixs.insert(swap, ixs[swap].clone());
+        }), "out of place");
+        // In front of an order that takes nothing from the wallet.
+        let mut swap = None;
+        changed(&build("jupiter_open_funded"), |ixs| swap = Some(ixs[place(ixs, is_swap)].clone()));
+        refused("jupiter_close", |b| changed(b, |ixs| {
+            let order = place(ixs, is_order);
+            ixs.insert(order, swap.unwrap());
+        }), "takes no collateral");
     }
 
     #[test]

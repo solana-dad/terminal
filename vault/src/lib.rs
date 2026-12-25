@@ -22,7 +22,7 @@
 //! Besides swaps, it signs the perp orders `buildPerp` makes on Jupiter Perps
 //! and GMTrade ([`perp`]): one venue instruction whose owner and receivers
 //! are the wallet, read from its bytes, behind at most one swap that buys
-//! exactly its collateral.
+//! exactly its collateral ([`fund`]).
 //!
 //! On a call of its own ([`Device::sign_send`]), and never unasked, it signs what
 //! leaves the wallet for good ([`send`]): SOL or one token sent to one
@@ -35,6 +35,7 @@
 
 pub mod device;
 pub mod error;
+mod fund;
 pub mod keys;
 pub mod perp;
 pub mod send;

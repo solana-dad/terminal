@@ -39,9 +39,11 @@
 //! is refused in words, and so is a Jito tip: the app never asks for one.
 //!
 //! A perp order of Jupiter Perps or GMTrade ([`crate::perp`]) is the one
-//! other thing signed here: in place of the `swap` instruction, or behind one
-//! that buys exactly its collateral, one venue instruction the signer reads
-//! with the venue's IDL, the same plumbing around it, the same fee cap.
+//! other thing signed here, in place of the `swap` instruction: one venue
+//! instruction the signer reads with the venue's IDL, the same plumbing around
+//! it, the same fee cap. In front of an order that takes collateral, and
+//! nowhere else, one venue may be called directly, for a swap that buys
+//! exactly that collateral ([`crate::fund`]).
 //!
 //! What does leave the wallet for good (SOL or tokens sent to someone, tokens
 //! burned) is not read here: it has rules of its own ([`crate::send`]) and a
@@ -66,6 +68,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde::Serialize;
 use solana_address::Address;
 
+use crate::fund::{self, Funding};
 use crate::perp::{self, PerpOrder, PerpVenue};
 use crate::venues::{self, ata};
 use crate::VaultError;
@@ -449,7 +452,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-fn u64_at(data: &[u8], at: usize) -> Option<u64> {
+pub(crate) fn u64_at(data: &[u8], at: usize) -> Option<u64> {
     data.get(at..at + 8)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }
@@ -559,6 +562,8 @@ fn judge(payer: &[u8; 32], tx: &Wire<'_>, policy: &Policy) -> Result<Summary, Va
     let mut swap: Option<Summary> = None;
     let mut creates = 0u32;
     let mut order: Option<PerpOrder> = None;
+    // The swap in front of a perp order, that buys its collateral.
+    let mut funding: Option<Funding> = None;
     let mut prepares = 0u32;
 
     for (n, ix) in tx.instructions.iter().enumerate() {
@@ -707,18 +712,36 @@ fn judge(payer: &[u8; 32], tx: &Wire<'_>, policy: &Policy) -> Result<Summary, Va
             creates += 1;
             continue;
         }
+        let of_instruction = |e| match e {
+            VaultError::Refused(why) => refuse(format!("instruction {n}: {why}")),
+            other => other,
+        };
+        if let Some(f) = fund::read(payer, tx, ix).map_err(of_instruction)? {
+            if order.is_some() || funding.replace(f).is_some() {
+                return Err(refuse(format!(
+                    "instruction {n} is a swap out of place; an order has one, in front of it"
+                )));
+            }
+            continue;
+        }
         return Err(refuse(format!(
             "instruction {n} calls {}, a program this signer does not sign for",
             b58(program)
         )));
     }
     let mut summary = match (swap, order) {
-        (Some(s), None) if prepares == 0 => s,
         (_, None) if prepares > 0 => {
             return Err(refuse("it prepares GMTrade accounts for no order"))
         }
-        (swap, Some(o)) => perp_summary(payer, swap, o, prepares)?,
-        _ => return Err(refuse("it calls the swap program nowhere, and no perp venue")),
+        (_, None) if funding.is_some() => {
+            return Err(refuse("it calls a venue directly; a swap goes through the swap program"))
+        }
+        (Some(s), None) => s,
+        (None, Some(o)) => perp_summary(payer, funding, o, prepares)?,
+        (Some(_), Some(_)) => {
+            return Err(refuse("it carries a swap and a perp order; a trade is one"))
+        }
+        (None, None) => return Err(refuse("it calls the swap program nowhere, and no perp venue")),
     };
 
     let priority = budget.priority(tx, others);
@@ -737,43 +760,58 @@ fn judge(payer: &[u8; 32], tx: &Wire<'_>, policy: &Policy) -> Result<Summary, Va
 
 /// A perp order and the swap that funds it, if one does: the swap only in
 /// front of an order that takes collateral, into exactly that collateral.
-fn perp_summary(payer: &[u8; 32], swap: Option<Summary>, o: PerpOrder, prepares: u32) -> Result<Summary, VaultError> {
+fn perp_summary(payer: &[u8; 32], funding: Option<Funding>, o: PerpOrder, prepares: u32) -> Result<Summary, VaultError> {
     if prepares > 0 && o.venue != PerpVenue::Gmtrade {
         return Err(refuse("it prepares GMTrade accounts for another venue's order"));
     }
-    let venue = o.venue.name().to_string();
-    let summary = match swap {
-        Some(mut s) => {
+    let mut summary = Summary {
+        version: Version::Legacy,
+        wallet: b58(payer),
+        spend_mint: None,
+        spend_min: 0,
+        spend_max: 0,
+        receive_mint: None,
+        receive_at_least: 0,
+        rent_allowance: 0,
+        venues: Vec::new(),
+        slippage_bps: 0,
+        priority_lamports: 0,
+        creates: 0,
+        blockhash: String::new(),
+        perp: None,
+    };
+    match funding {
+        Some(f) => {
             if !o.action.takes_collateral() {
                 return Err(refuse("it swaps in front of an order that takes no collateral"));
             }
-            if s.receive_mint != o.mint {
-                return Err(refuse("its swap pays a token the order does not take"));
+            let collateral = o.mint.as_deref().and_then(crate::keys::decode_address);
+            let account = collateral.and_then(|m| ata(&Address::from(*payer), &TOKEN, &Address::from(m)));
+            if account != Some(f.into) {
+                return Err(refuse("its swap does not pay this wallet's account of the collateral"));
             }
-            s.venues.push(venue);
-            s
-        }
-        None => {
-            let spends = o.action.takes_collateral() && o.collateral_atoms > 0;
-            Summary {
-                version: Version::Legacy,
-                wallet: b58(payer),
-                spend_mint: if spends { o.mint.clone() } else { None },
-                spend_min: if spends { o.collateral_atoms } else { 0 },
-                spend_max: if spends { o.collateral_atoms } else { 0 },
-                receive_mint: None,
-                receive_at_least: 0,
-                rent_allowance: 0,
-                venues: vec![venue],
-                slippage_bps: 0,
-                priority_lamports: 0,
-                creates: 0,
-                blockhash: String::new(),
-                perp: None,
+            if f.out != o.collateral_atoms {
+                return Err(refuse(format!(
+                    "its swap buys {} atoms of the collateral, and the order takes {}",
+                    f.out, o.collateral_atoms
+                )));
             }
+            summary.spend_mint = Some(f.pays.to_string());
+            summary.spend_max = f.most;
+            summary.receive_mint.clone_from(&o.mint);
+            summary.receive_at_least = f.out;
+            summary.venues.push(f.venue.to_string());
         }
-    };
-    Ok(Summary { perp: Some(o), ..summary })
+        None if o.action.takes_collateral() && o.collateral_atoms > 0 => {
+            summary.spend_mint.clone_from(&o.mint);
+            summary.spend_min = o.collateral_atoms;
+            summary.spend_max = o.collateral_atoms;
+        }
+        None => {}
+    }
+    summary.venues.push(o.venue.name().to_string());
+    summary.perp = Some(o);
+    Ok(summary)
 }
 
 /// The one `swap` instruction: its accounts, its wire, its claims.
