@@ -640,9 +640,44 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// **What `path` holds**, a file [`write_private`] keeps, or the defaults.
+/// A file that is there and does not read (another version's, a disk that
+/// failed) is moved beside it, to `<name>.unread`, before the defaults come
+/// to be written in its place: a setting that did not read is not a setting
+/// lost.
+pub fn read_private<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let read = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(_) => None,
+    };
+    read.unwrap_or_else(|| {
+        let _ = fs::rename(path, path.with_extension("unread"));
+        T::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Red (the defaults, and the file left where the next save writes): one
+    /// field of another version, and everything kept was gone.
+    #[test]
+    fn a_file_that_does_not_read_is_kept_beside() {
+        let path = temp_path("unread");
+        let aside = path.with_extension("unread");
+        assert_eq!(read_private::<Vec<u8>>(&path), Vec::<u8>::new());
+        assert!(!aside.exists(), "nothing there, nothing kept");
+        write_private(&path, b"[1,2]").unwrap();
+        assert_eq!(read_private::<Vec<u8>>(&path), [1, 2]);
+        assert!(path.exists() && !aside.exists());
+        write_private(&path, b"{\"key\":\"k\"}").unwrap();
+        assert_eq!(read_private::<Vec<u8>>(&path), Vec::<u8>::new());
+        write_private(&path, b"[]").unwrap();
+        assert_eq!(fs::read(&aside).unwrap(), b"{\"key\":\"k\"}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
 
     /// Cheap enough for tests, at the floor unlock accepts.
     const TEST_KDF: Kdf = Kdf::FLOOR;

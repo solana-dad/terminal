@@ -340,11 +340,7 @@ impl Tracker {
     /// What `tracker.json` keeps, or nothing yet.
     pub fn load() -> Tracker {
         let path = store_path();
-        let stored: Stored = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let mut t = Tracker::from_stored(stored);
+        let mut t = Tracker::from_stored(dad_desktop_engine::dad_vault::read_private(&path));
         t.path = Some(path);
         t
     }

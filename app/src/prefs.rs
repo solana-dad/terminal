@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dad_desktop_engine::dad_vault::{device, write_private, Policy};
+use dad_desktop_engine::dad_vault::{device, read_private, write_private, Policy};
 use dad_desktop_engine::{settings_path, Config, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -161,15 +161,21 @@ impl Prefs {
     /// What [`settings_path`] holds, or the defaults.
     pub fn load() -> Prefs {
         let path = settings_path();
-        let mut p = std::fs::read(&path).map(|b| Prefs::read(&b)).unwrap_or_default();
+        let mut p = read_private::<Prefs>(&path).cleaned();
         p.path = path;
         p
     }
 
     /// A `desktop.json`'s bytes, cleaned: what does not read is the
     /// defaults.
+    #[cfg(test)]
     fn read(bytes: &[u8]) -> Prefs {
-        let mut p: Prefs = serde_json::from_slice(bytes).unwrap_or_default();
+        serde_json::from_slice::<Prefs>(bytes).unwrap_or_default().cleaned()
+    }
+
+    /// What was read, within what the app takes.
+    fn cleaned(self) -> Prefs {
+        let mut p = self;
         p.dad = p.dad.clean();
         let caps = clean_policy(p.max_fee_lamports, p.max_slippage_bps as u32);
         p.max_fee_lamports = caps.max_priority_lamports;

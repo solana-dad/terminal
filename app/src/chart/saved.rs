@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use dad_chart::chart::ChartLayout;
 use dad_chart::studies::study_store::StudySnapshot;
 use dad_chart::types::ChartStyleName;
+use dad_desktop_engine::dad_vault::{read_private, write_private};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -27,10 +28,7 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Saved {
-    std::fs::read(path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    read_private(&path())
 }
 
 /// The layout a chart of `market` opens with.
@@ -53,12 +51,5 @@ pub fn store(market: &str, layout: &ChartLayout) {
         saved.drawings.insert(market.to_string(), layout.drawings.clone());
     }
     let Ok(json) = serde_json::to_vec_pretty(&saved) else { return };
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_private(&path(), &json);
 }
