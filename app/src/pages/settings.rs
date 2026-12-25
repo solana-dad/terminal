@@ -882,9 +882,7 @@ impl Desk {
                 None => ("—", None),
             };
             let mut detail: Vec<String> = Vec::new();
-            if let Some(r) = s.declared_rps {
-                detail.push(format!("{r} calls a second"));
-            } else if let Some(r) = s.rate() {
+            if let Some(r) = s.rate() {
                 detail.push(format!("about {} calls a second", fmt::num(r)));
             }
             if s.waits > 0 {
