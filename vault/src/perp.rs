@@ -29,9 +29,10 @@
 //! - the order kinds are the trader's own (no swap order, no liquidation,
 //!   no auto-deleveraging), and a GMTrade order names no swap path.
 //!
-//! What a venue instruction says (the action, the side, the collateral, the
-//! size, the trigger) is [`PerpOrder`], which the device shows before it
-//! signs. Whether the price is fair is the venue's oracle's: the keeper
+//! What a venue instruction says (the market, the action, the side, the
+//! collateral, the size, the trigger, the price limit) is [`PerpOrder`],
+//! which the device shows before it signs, and which whoever asked for the
+//! order holds to what was asked. A market is known by [`crate::markets`]. Whether the price is fair is the venue's oracle's: the keeper
 //! fills at it, within the bound the order sets.
 
 use dad_token::address::{
@@ -51,14 +52,14 @@ pub const GMTRADE_STORE: Address = Address::from_str_const("Gmso1uvJnLbawvw7yezd
 /// Jupiter's pool, and the custodies of its three markets (SOL, ETH, BTC): a
 /// long's collateral is its own market's, a short's is USDC's.
 const JUP_POOL: Address = Address::from_str_const("5BUwFW4nRbftYTDMbgxykoFWqWHPzahFSNAaaaJtVKsq");
-const JUP_CUSTODIES: [Address; 3] = [
-    Address::from_str_const("7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz"),
-    Address::from_str_const("AQCGyheWPLeo6Qp9WpYS9m3Qj479t7R636N9ey1rEjEn"),
-    Address::from_str_const("5Pv3gM9JrFFH883SWAhvJC9RPYmo8UNxuFtv5bMMALkm"),
+const JUP_CUSTODIES: [(&str, Address); 3] = [
+    ("SOL-PERP", Address::from_str_const("7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz")),
+    ("ETH-PERP", Address::from_str_const("AQCGyheWPLeo6Qp9WpYS9m3Qj479t7R636N9ey1rEjEn")),
+    ("BTC-PERP", Address::from_str_const("5Pv3gM9JrFFH883SWAhvJC9RPYmo8UNxuFtv5bMMALkm")),
 ];
 const JUP_USDC_CUSTODY: Address = Address::from_str_const("G18jKKXQwBbrHeiK3C9MRXhkHsLHf7XgCSisykV46EZa");
 /// GMTrade's store account (its program keeps one per deployment).
-const GM_STORE_ACCOUNT: Address = Address::from_str_const("CTDLvGGXnoxvqLyTpGzdGLg9pD6JexKxKXSV8tqqo8bN");
+pub(crate) const GM_STORE_ACCOUNT: Address = Address::from_str_const("CTDLvGGXnoxvqLyTpGzdGLg9pD6JexKxKXSV8tqqo8bN");
 
 /// The most lamports a GMTrade order may hold for its keeper: 0.01 SOL,
 /// thirty times what `buildPerp` asks (300,000).
@@ -75,8 +76,12 @@ const GM_CREATE_ORDER_V2: [u8; 8] = [0xc8, 0x9d, 0x03, 0xb6, 0x03, 0xa4, 0xa2, 0
 const GM_UPDATE_ORDER_V2: [u8; 8] = [0xc3, 0xaf, 0xcf, 0x21, 0xab, 0xf6, 0x29, 0xb0];
 const GM_CLOSE_ORDER_V2: [u8; 8] = [0xd5, 0xd9, 0x62, 0x64, 0xe1, 0xcd, 0x4c, 0xb8];
 
-/// GMTrade's USD values carry 20 decimals; the summary's, 6.
+/// GMTrade's USD values carry 20 decimals; the summary's sizes, 6, and its
+/// prices, 12.
 const GM_USD_TO_E6: u128 = 100_000_000_000_000;
+const GM_USD_TO_E12: u128 = 100_000_000;
+/// Jupiter's prices carry 6.
+const E6_TO_E12: u128 = 1_000_000;
 
 /// Where a perp order goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -133,7 +138,7 @@ pub enum PerpAction {
     TakeProfit,
     /// GMTrade's stop-loss decrease.
     StopLoss,
-    /// Moves a resting order's trigger or size (GMTrade).
+    /// Moves a resting order's trigger (GMTrade).
     Update,
     /// Closes a resting request or order: its collateral and fee back.
     Cancel,
@@ -144,16 +149,31 @@ impl PerpAction {
     pub fn takes_collateral(self) -> bool {
         matches!(self, PerpAction::Increase | PerpAction::LimitIncrease | PerpAction::AddCollateral)
     }
+
+    /// Size leaves the position, now or at its trigger.
+    pub fn closes(self) -> bool {
+        matches!(self, PerpAction::Decrease | PerpAction::Trigger | PerpAction::TakeProfit | PerpAction::StopLoss)
+    }
+}
+
+/// A perp market: its name, and what `getMarkets` lists it under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpMarket {
+    pub name: String,
+    pub address: String,
 }
 
 /// **A perp order, as its venue instruction says it.** Amounts are atoms of
-/// `mint`; USD figures carry six decimals.
+/// `mint`; USD figures carry six decimals, prices twelve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpOrder {
     pub venue: PerpVenue,
     pub action: PerpAction,
-    /// When the bytes say it: an increase's, a GMTrade order's.
+    /// `None` for a GMTrade cancel, whose bytes name the order alone.
+    pub market: Option<PerpMarket>,
+    /// `None` for a GMTrade cancel or update. Jupiter's is its position's.
     pub side: Option<PerpSide>,
     /// The collateral's mint: what the order takes in, or what a decrease
     /// pays out in.
@@ -170,12 +190,14 @@ pub struct PerpOrder {
     pub size_usd_e6: u64,
     /// It closes the whole position.
     pub entire: bool,
-    /// Jupiter's trigger, USD. A GMTrade trigger is in the index token's
-    /// atoms, which the bytes do not name: `None`.
-    pub trigger_price_e6: Option<u64>,
+    /// The price the order waits for, and whether at or above it, or at or
+    /// below. A GMTrade update does not say which.
+    #[serde(serialize_with = "price_as_string")]
+    pub trigger_price_e12: Option<u128>,
     pub trigger_above: Option<bool>,
-    /// The worst price the keeper may fill at (Jupiter's `priceSlippage`).
-    pub price_limit_e6: Option<u64>,
+    /// The worst price the keeper may fill at. `None`: at any.
+    #[serde(serialize_with = "price_as_string")]
+    pub price_limit_e12: Option<u128>,
     /// GMTrade's keeper fee, held by the order: what is not used comes back.
     #[serde(serialize_with = "as_string")]
     pub execution_lamports: u64,
@@ -184,12 +206,11 @@ pub struct PerpOrder {
     pub position: Option<String>,
 }
 
-/// What one venue instruction is.
-pub(crate) enum Read {
-    /// GMTrade's `prepare_user` / `prepare_position`: the wallet's own
-    /// accounts on the store, paid by it, in front of an order.
-    Prepare,
-    Order(PerpOrder),
+fn price_as_string<S: serde::Serializer>(v: &Option<u128>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => s.serialize_some(&v.to_string()),
+        None => s.serialize_none(),
+    }
 }
 
 /// The params of a venue instruction, after its eight bytes.
@@ -237,6 +258,14 @@ impl<'a> Params<'a> {
             f(self).map(Some)
         } else {
             Ok(None)
+        }
+    }
+
+    /// An option `buildPerp` leaves out, and the review has no line for.
+    fn unset<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, VaultError>, what: &str) -> Result<(), VaultError> {
+        match self.option(f)? {
+            Some(_) => Err(refuse(format!("it sets {what}"))),
+            None => Ok(()),
         }
     }
 
@@ -352,18 +381,35 @@ fn token_account(owner: &[u8; 32], mint: &[u8; 32]) -> Result<[u8; 32], VaultErr
         .ok_or_else(|| refuse("an account of it has no address"))
 }
 
-/// The custody of the Jupiter market `position` is the wallet's own on.
-fn jupiter_custody(payer: &[u8; 32], position: &[u8; 32]) -> Result<[u8; 32], VaultError> {
-    for custody in &JUP_CUSTODIES {
-        for (collateral, side) in [(custody, 1u8), (&JUP_USDC_CUSTODY, 2)] {
+/// The Jupiter market `position` is the wallet's own on, by its name and
+/// custody, and its side.
+fn jupiter_market(payer: &[u8; 32], position: &[u8; 32]) -> Result<(PerpMarket, [u8; 32], PerpSide), VaultError> {
+    for (name, custody) in &JUP_CUSTODIES {
+        for (collateral, side, seed) in [(custody, PerpSide::Long, 1u8), (&JUP_USDC_CUSTODY, PerpSide::Short, 2)] {
             let seeds: [&[u8]; 6] =
-                [b"position", payer, JUP_POOL.as_ref(), custody.as_ref(), collateral.as_ref(), &[side]];
+                [b"position", payer, JUP_POOL.as_ref(), custody.as_ref(), collateral.as_ref(), &[seed]];
             if derived(&seeds, &JUPITER_PERPS)? == *position {
-                return Ok(custody.to_bytes());
+                let market = PerpMarket { name: (*name).into(), address: custody.to_string() };
+                return Ok((market, custody.to_bytes(), side));
             }
         }
     }
     Err(refuse(format!("its position {} is not this wallet's", b58(position))))
+}
+
+/// The GMTrade market `account` is, and the decimals of its index token.
+fn gmtrade_market(account: &[u8; 32]) -> Result<(PerpMarket, u8), VaultError> {
+    let m = crate::markets::gmtrade(account)
+        .ok_or_else(|| refuse(format!("its market {} is not one this version knows", b58(account))))?;
+    Ok((PerpMarket { name: m.name.into(), address: m.token.into() }, m.decimals))
+}
+
+/// GMTrade's price, USD with 20 decimals for an atom of a token of
+/// `decimals`, as USD with 12 for a whole one.
+fn gm_price(unit: u128, decimals: u8) -> Result<u128, VaultError> {
+    unit.checked_mul(10u128.pow(u32::from(decimals)))
+        .map(|v| v / GM_USD_TO_E12)
+        .ok_or_else(|| refuse("a price of it is out of range"))
 }
 
 /// USD with 20 decimals as USD with 6.
@@ -371,8 +417,10 @@ fn gm_usd(v: u128) -> u64 {
     u64::try_from(v / GM_USD_TO_E6).unwrap_or(u64::MAX)
 }
 
-/// One venue instruction of `tx`, which `payer` signs.
-pub(crate) fn judge(payer: &[u8; 32], tx: &Wire<'_>, ix: &Instruction<'_>, venue: PerpVenue) -> Result<Read, VaultError> {
+/// One venue instruction of `tx`, which `payer` signs. `None`: GMTrade's
+/// `prepare_user` or `prepare_position`, the wallet's own accounts on the
+/// store, paid by it, in front of an order.
+pub(crate) fn judge(payer: &[u8; 32], tx: &Wire<'_>, ix: &Instruction<'_>, venue: PerpVenue) -> Result<Option<PerpOrder>, VaultError> {
     let program = match venue {
         PerpVenue::Jupiter => JUPITER_PERPS,
         PerpVenue::Gmtrade => GMTRADE_STORE,
@@ -391,20 +439,27 @@ pub(crate) fn judge(payer: &[u8; 32], tx: &Wire<'_>, ix: &Instruction<'_>, venue
     }
 }
 
-fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params<'_>) -> Result<Read, VaultError> {
+fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params<'_>) -> Result<Option<PerpOrder>, VaultError> {
+    let price = |e6: u64| u128::from(e6) * E6_TO_E12;
+    // Every request but a cancel names its market's custody eighth.
     let order = |action, mint: usize, request: usize, position: usize| -> Result<PerpOrder, VaultError> {
+        let (market, custody, side) = jupiter_market(payer, &a.key(position)?)?;
+        if !matches!(action, PerpAction::Cancel) && a.key(7)? != custody {
+            return Err(refuse(format!("its custody {} is not its position's", b58(&a.key(7)?))));
+        }
         Ok(PerpOrder {
             venue: PerpVenue::Jupiter,
             action,
-            side: None,
+            market: Some(market),
+            side: Some(side),
             mint: Some(b58(&a.key(mint)?)),
             collateral_atoms: 0,
             collateral_usd_e6: 0,
             size_usd_e6: 0,
             entire: false,
-            trigger_price_e6: None,
+            trigger_price_e12: None,
             trigger_above: None,
-            price_limit_e6: None,
+            price_limit_e12: None,
             execution_lamports: 0,
             order: b58(&a.key(request)?),
             position: Some(b58(&a.key(position)?)),
@@ -426,19 +481,22 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 _ => return Err(refuse("its side is neither long nor short")),
             };
             let limit = p.u64()?;
-            let _jupiter_minimum_out = p.option(Params::u64)?;
+            p.unset(Params::u64, "a least output")?;
             let _counter = p.u64()?;
             p.end()?;
             if collateral == 0 && size == 0 {
                 return Err(refuse("the increase adds nothing"));
             }
             let action = if size == 0 { PerpAction::AddCollateral } else { PerpAction::Increase };
-            Ok(Read::Order(PerpOrder {
-                side: Some(side),
+            let order = order(action, 9, 5, 4)?;
+            if order.side != Some(side) {
+                return Err(refuse("its side is not its position's"));
+            }
+            Ok(Some(PerpOrder {
                 collateral_atoms: collateral,
                 size_usd_e6: size,
-                price_limit_e6: Some(limit),
-                ..order(action, 9, 5, 4)?
+                price_limit_e12: Some(price(limit)),
+                ..order
             }))
         }
         // owner, receivingAccount, perpetuals, pool, position,
@@ -451,16 +509,16 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
             let collateral_usd = p.u64()?;
             let size = p.u64()?;
             let limit = p.u64()?;
-            let _jupiter_minimum_out = p.option(Params::u64)?;
+            p.unset(Params::u64, "a least output")?;
             let entire = p.option(Params::bool)?.unwrap_or(false);
             let _counter = p.u64()?;
             p.end()?;
             let action = if size == 0 && !entire { PerpAction::RemoveCollateral } else { PerpAction::Decrease };
-            Ok(Read::Order(PerpOrder {
+            Ok(Some(PerpOrder {
                 collateral_usd_e6: collateral_usd,
                 size_usd_e6: size,
                 entire,
-                price_limit_e6: Some(limit),
+                price_limit_e12: Some(price(limit)),
                 ..order(action, 9, 5, 4)?
             }))
         }
@@ -479,7 +537,7 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 _ => return Err(refuse("its request type is neither market nor trigger")),
             };
             let limit = p.option(Params::u64)?;
-            let _jupiter_minimum_out = p.option(Params::u64)?;
+            p.unset(Params::u64, "a least output")?;
             let trigger_price = p.option(Params::u64)?;
             let above = p.option(Params::bool)?;
             let entire = p.option(Params::bool)?.unwrap_or(false);
@@ -493,20 +551,20 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 (false, true) => PerpAction::RemoveCollateral,
                 (false, false) => PerpAction::Decrease,
             };
-            Ok(Read::Order(PerpOrder {
+            Ok(Some(PerpOrder {
                 collateral_usd_e6: collateral_usd,
                 size_usd_e6: size,
                 entire,
-                trigger_price_e6: trigger_price,
+                trigger_price_e12: trigger_price.map(price),
                 trigger_above: above,
-                price_limit_e6: limit,
+                price_limit_e12: limit.map(price),
                 ..order(action, 11, 5, 4)?
             }))
         }
         JUP_CLOSE_REQUEST_3 => {
             p.end()?;
             let (request, position, mint) = (a.key(4)?, a.key(6)?, a.key(8)?);
-            let custody = jupiter_custody(payer, &position)?;
+            let (_, custody, _) = jupiter_market(payer, &position)?;
             let absent = Some(a.program);
             a.are(&[
                 ("keeper", absent),
@@ -527,7 +585,7 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
                 ("event authority", Some(derived(&[b"__event_authority"], &JUPITER_PERPS)?)),
                 ("program", absent),
             ])?;
-            Ok(Read::Order(order(PerpAction::Cancel, 8, 4, 6)?))
+            Ok(Some(order(PerpAction::Cancel, 8, 4, 6)?))
         }
         d => Err(refuse(format!(
             "it is Jupiter Perps instruction {}, which this signer does not sign",
@@ -536,12 +594,12 @@ fn jupiter(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
     }
 }
 
-fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params<'_>) -> Result<Read, VaultError> {
+fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params<'_>) -> Result<Option<PerpOrder>, VaultError> {
     match disc {
         // owner, store, user / market, position, system_program
         GM_PREPARE_USER | GM_PREPARE_POSITION => {
             a.must_be(0, payer, "owner")?;
-            Ok(Read::Prepare)
+            Ok(None)
         }
         // owner, receiver, store, market, user, order, position,
         // initial_collateral_token, final_output_token, long_token,
@@ -555,18 +613,18 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
             a.must_be_absent(20, "callback program")?;
             let _nonce = p.take(32)?;
             let kind = p.u8()?;
-            let _decrease_swap = p.option(Params::u8)?;
+            let decrease_swap = p.option(Params::u8)?;
             let execution = p.u64()?;
             let swap_path = p.u8()?;
             let collateral = p.u64()?;
             let size = p.u128()?;
             let long = p.bool()?;
             let _collateral_long = p.bool()?;
-            let _min_output = p.option(Params::u128)?;
+            p.unset(Params::u128, "a least output")?;
             let trigger = p.option(Params::u128)?;
-            let _acceptable = p.option(Params::u128)?;
+            let limit = p.option(Params::u128)?;
             let _unwrap = p.bool()?;
-            let _valid_from = p.option(Params::u64)?;
+            p.unset(Params::u64, "a time to start from")?;
             let callback = p.option(Params::u8)?;
             p.end()?;
             if callback.is_some() {
@@ -574,6 +632,10 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
             }
             if swap_path != 0 {
                 return Err(refuse("the order swaps through other markets"));
+            }
+            // What a close pays out, sold in the pool at its fee.
+            if decrease_swap.is_some_and(|kind| kind != 0) {
+                return Err(refuse("the order swaps what the close pays out"));
             }
             if execution > MAX_EXECUTION_LAMPORTS {
                 return Err(refuse(format!(
@@ -595,20 +657,30 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
             }
             // An increase takes the initial collateral; a decrease pays the
             // final output token.
+            let (market, decimals) = gmtrade_market(&a.key(3)?)?;
+            let price = |unit| gm_price(unit, decimals);
+            // A long's limit waits for a fall and its profit for a rise, and
+            // a short's the other way.
+            let trigger_above = match action {
+                PerpAction::TakeProfit => Some(long),
+                PerpAction::LimitIncrease | PerpAction::StopLoss => Some(!long),
+                _ => None,
+            };
             let mint = if action.takes_collateral() { 7 } else { 8 };
             let mint = (!a.absent(mint)?).then(|| a.key(mint)).transpose()?;
-            Ok(Read::Order(PerpOrder {
+            Ok(Some(PerpOrder {
                 venue: PerpVenue::Gmtrade,
                 action,
+                market: Some(market),
                 side: Some(if long { PerpSide::Long } else { PerpSide::Short }),
                 mint: mint.as_ref().map(b58),
                 collateral_atoms: collateral,
                 collateral_usd_e6: 0,
                 size_usd_e6: gm_usd(size),
                 entire: false,
-                trigger_price_e6: None,
-                trigger_above: None,
-                price_limit_e6: None,
+                trigger_price_e12: trigger.map(price).transpose()?,
+                trigger_above,
+                price_limit_e12: limit.map(price).transpose()?,
                 execution_lamports: execution,
                 order: b58(&a.key(5)?),
                 position: (!a.absent(6)?).then(|| a.key(6).map(|k| b58(&k))).transpose()?,
@@ -618,24 +690,27 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
         GM_UPDATE_ORDER_V2 => {
             a.must_be(0, payer, "owner")?;
             a.must_be_absent(5, "callback program")?;
-            let size = p.option(Params::u128)?;
-            let _acceptable = p.option(Params::u128)?;
-            let _trigger = p.option(Params::u128)?;
-            let _min_output = p.option(Params::u128)?;
-            let _valid_from = p.option(Params::u64)?;
+            // A size of zero is one the program takes: a stop that closes nothing.
+            p.unset(Params::u128, "a new size")?;
+            let limit = p.option(Params::u128)?;
+            let trigger = p.option(Params::u128)?;
+            p.unset(Params::u128, "a least output")?;
+            p.unset(Params::u64, "a time to start from")?;
             p.end()?;
-            Ok(Read::Order(PerpOrder {
+            let (market, decimals) = gmtrade_market(&a.key(2)?)?;
+            Ok(Some(PerpOrder {
                 venue: PerpVenue::Gmtrade,
                 action: PerpAction::Update,
+                market: Some(market),
                 side: None,
                 mint: None,
                 collateral_atoms: 0,
                 collateral_usd_e6: 0,
-                size_usd_e6: size.map_or(0, gm_usd),
+                size_usd_e6: 0,
                 entire: false,
-                trigger_price_e6: None,
+                trigger_price_e12: trigger.map(|t| gm_price(t, decimals)).transpose()?,
                 trigger_above: None,
-                price_limit_e6: None,
+                price_limit_e12: limit.map(|l| gm_price(l, decimals)).transpose()?,
                 execution_lamports: 0,
                 order: b58(&a.key(3)?),
                 position: None,
@@ -690,18 +765,19 @@ fn gmtrade(payer: &[u8; 32], a: &Accounts<'_, '_>, disc: [u8; 8], p: &mut Params
             let reason = p.u32()? as usize;
             p.take(reason)?;
             p.end()?;
-            Ok(Read::Order(PerpOrder {
+            Ok(Some(PerpOrder {
                 venue: PerpVenue::Gmtrade,
                 action: PerpAction::Cancel,
+                market: None,
                 side: None,
                 mint: None,
                 collateral_atoms: 0,
                 collateral_usd_e6: 0,
                 size_usd_e6: 0,
                 entire: false,
-                trigger_price_e6: None,
+                trigger_price_e12: None,
                 trigger_above: None,
-                price_limit_e6: None,
+                price_limit_e12: None,
                 execution_lamports: 0,
                 order: b58(&order),
                 position: None,
@@ -824,7 +900,7 @@ mod tests {
         assert_eq!((o.side, o.mint.as_deref(), o.collateral_atoms), (Some(PerpSide::Long), Some(WSOL), atoms));
         assert_eq!(o.size_usd_e6, b.quote["notionalUsdE6"].as_u64().unwrap());
         // Over the mark: the most a long pays.
-        assert!(o.price_limit_e6.unwrap() > b.quote["mark"]["priceE6"].as_u64().unwrap());
+        assert!(o.price_limit_e12.unwrap() / E6_TO_E12 > u128::from(b.quote["mark"]["priceE6"].as_u64().unwrap()));
         assert_eq!((s.spend_mint.as_deref(), s.spend_max), (Some(WSOL), atoms));
         assert_eq!(s.venues, vec!["Jupiter Perps".to_string()]);
 
@@ -852,10 +928,102 @@ mod tests {
 
     #[test]
     fn a_trigger_says_its_price() {
-        let o = order(&build("jupiter_take_profit"));
-        assert_eq!((o.trigger_price_e6, o.trigger_above, o.entire), (Some(200_000_000), Some(true), true));
-        let o = order(&build("jupiter_stop_loss"));
-        assert_eq!((o.trigger_price_e6, o.trigger_above), (Some(50_000_000), Some(false)));
+        let dollars = |e2: u128| Some(e2 * 10_000_000_000);
+        let want = [
+            ("jupiter_take_profit", dollars(20_000), Some(true), None),
+            ("jupiter_stop_loss", dollars(5_000), Some(false), None),
+            // A long that waits for a fall, and pays 1% more at most.
+            ("gmtrade_limit", dollars(5_000), Some(false), dollars(5_050)),
+            ("gmtrade_take_profit", Some(10_305_627_000_000), Some(true), None),
+            ("gmtrade_stop_loss", Some(5_945_554_000_000), Some(false), None),
+            // The bytes of a move do not say which way.
+            ("gmtrade_update", Some(50_550_500_000_000), None, Some(51_056_005_000_000)),
+        ];
+        for (name, trigger, above, limit) in want {
+            let o = order(&build(name));
+            assert_eq!((o.trigger_price_e12, o.trigger_above, o.price_limit_e12), (trigger, above, limit), "{name}");
+        }
+        assert!(order(&build("jupiter_take_profit")).entire);
+    }
+
+    #[test]
+    fn an_order_says_its_market_and_side() {
+        use PerpSide::{Long, Short};
+        let sol = ("SOL-PERP", "7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz");
+        let btc = ("BTC-PERP", "5Pv3gM9JrFFH883SWAhvJC9RPYmo8UNxuFtv5bMMALkm");
+        let gm_sol = ("SOL-PERP · WSOL-USDC", "BwN2FWixP5JyKjJNyD1YcRKN1XhgvFtnzrPrkfyb4DkW");
+        let gm_link = ("LINK-PERP · WSOL-USDC", "3pHXv5NsrxwkDdus2e1rTHoaNK9zUUnGwcwg1oeeCGzd");
+        let want = [
+            ("jupiter_open", Some(sol), Some(Long)),
+            ("jupiter_open_funded", Some(sol), Some(Short)),
+            ("jupiter_close", Some(sol), Some(Long)),
+            ("jupiter_stop_loss", Some(sol), Some(Long)),
+            ("jupiter_cancel", Some(btc), Some(Short)),
+            ("jupiter_cancel_sol", Some(sol), Some(Long)),
+            ("gmtrade_open_funded", Some(gm_sol), Some(Short)),
+            ("gmtrade_limit", Some(gm_sol), Some(Long)),
+            ("gmtrade_close", Some(gm_link), Some(Long)),
+            ("gmtrade_update", Some(gm_sol), None),
+            // Its bytes name the order, and nothing of its market.
+            ("gmtrade_cancel", None, None),
+        ];
+        for (name, market, side) in want {
+            let o = order(&build(name));
+            let read = o.market.as_ref().map(|m| (m.name.as_str(), m.address.as_str()));
+            assert_eq!((read, o.side), (market, side), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_market_the_signer_cannot_name_is_not_signed_for() {
+        for (name, j) in [("gmtrade_limit", 3), ("gmtrade_close", 3), ("gmtrade_update", 2)] {
+            refused(name, |b| with_account(b, is_order, j, &stranger()), "not one this version knows");
+        }
+        // Jupiter's is its position's, the wallet's own.
+        for name in ["jupiter_open", "jupiter_close", "jupiter_stop_loss"] {
+            refused(name, |b| with_account(b, is_order, 4, &stranger()), "not this wallet's");
+            refused(name, |b| with_account(b, is_order, 7, &stranger()), "not its position's");
+        }
+        // Long written as short: the discriminator, the size, the collateral.
+        refused("jupiter_open", |b| changed(b, |ixs| ixs.iter_mut().find(|ix| is_order(ix)).unwrap().data[24] = 2), "its side");
+    }
+
+    #[test]
+    fn what_the_review_has_no_line_for_is_refused() {
+        // The last option of a GMTrade order but the callback, and Jupiter's
+        // least output, after the side and the limit.
+        let set = |b: &Build, from_end: usize, len: usize| {
+            changed(b, |ixs| {
+                let data = &mut ixs.iter_mut().find(|ix| is_order(ix)).unwrap().data;
+                let at = data.len() - from_end;
+                assert_eq!(data[at], 0);
+                data[at] = 1;
+                data.splice(at + 1..at + 1, vec![1; len]);
+            })
+        };
+        refused("gmtrade_limit", |b| set(b, 2, 8), "a time to start from");
+        refused("gmtrade_update", |b| set(b, 1, 8), "a time to start from");
+        refused("gmtrade_update", |b| set(b, 2, 16), "a least output");
+        refused("jupiter_open", |b| set(b, 9, 8), "a least output");
+        // A resting order's size, zero too; and a close's proceeds swapped,
+        // after the nonce, the kind and the option's tag.
+        for size in [0, 1] {
+            let sized = |ixs: &mut Vec<Instruction>| {
+                let data = &mut ixs.iter_mut().find(|ix| is_order(ix)).unwrap().data;
+                assert_eq!(data[8], 0);
+                data[8] = 1;
+                data.splice(9..9, u128::to_le_bytes(size));
+            };
+            refused("gmtrade_update", |b| changed(b, sized), "a new size");
+        }
+        for name in ["gmtrade_close", "gmtrade_stop_loss"] {
+            let swapped = |ixs: &mut Vec<Instruction>| {
+                let data = &mut ixs.iter_mut().find(|ix| is_order(ix)).unwrap().data;
+                assert_eq!(data[41..43], [1, 0]);
+                data[42] = 2;
+            };
+            refused(name, |b| changed(b, swapped), "swaps what the close pays out");
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub mod device;
 pub mod error;
 mod fund;
 pub mod keys;
+pub mod markets;
 pub mod perp;
 pub mod send;
 pub mod sign;
@@ -48,7 +49,7 @@ mod testing;
 
 pub use device::{Device, Review, Secret, Settings, Signed, View};
 pub use error::VaultError;
-pub use perp::{PerpAction, PerpOrder, PerpSide, PerpVenue};
+pub use perp::{PerpAction, PerpMarket, PerpOrder, PerpSide, PerpVenue};
 pub use send::{Outflow, Outgoing};
 pub use sign::{Policy, Summary};
 pub use store::{write_private, File, Kdf, Medium, Memory, Vault, WalletInfo};

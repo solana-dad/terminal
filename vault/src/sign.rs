@@ -596,11 +596,11 @@ fn judge(payer: &[u8; 32], tx: &Wire<'_>, policy: &Policy) -> Result<Summary, Va
                 other => other,
             })?;
             match read {
-                perp::Read::Prepare => {
+                None => {
                     prepares += 1;
                     creates += 1;
                 }
-                perp::Read::Order(o) => {
+                Some(o) => {
                     if order.replace(o).is_some() {
                         return Err(refuse(format!(
                             "instruction {n} is a second perp order; a trade is one"

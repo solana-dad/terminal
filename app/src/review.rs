@@ -5,11 +5,12 @@
 //! disagree, the bytes are what the chain will run. An order of several
 //! wallets is one review: their sums, then each wallet's swap, and one
 //! approval for them all. A perp order is shown as its venue instruction
-//! says it: the action, the collateral, the size, the trigger, the keeper's
-//! fee. A send or a burn has a screen of its own (`transfer.rs`).
+//! says it: the market, the action, the collateral, the size, the trigger,
+//! the worst price, the keeper's fee, and the order a cancel takes back, with
+//! every digit. A send or a burn has a screen of its own (`transfer.rs`).
 
 use dad_desktop_engine::dad_vault::device::REVIEW_TTL;
-use dad_desktop_engine::dad_vault::{PerpAction, PerpOrder, PerpSide, Review, Summary};
+use dad_desktop_engine::dad_vault::{markets, PerpAction, PerpMarket, PerpOrder, PerpSide, Review, Summary};
 use dad_desktop_engine::{Address, USDC, USDT, WSOL};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -32,6 +33,15 @@ impl Desk {
                 Some(d) => format!("{} {}", fmt::atoms(atoms, d), self.mint_label(&m)),
                 None => format!("{atoms} atoms of {}", fmt::short(&m)),
             },
+        }
+    }
+
+    /// What a perp order pays or takes, to the atom, with the name and the
+    /// decimals the vault itself has for its mint.
+    fn perp_amount(&self, mint: Option<&str>, atoms: u64) -> String {
+        match mint.and_then(markets::collateral) {
+            Some((name, decimals)) => format!("{} {name}", fmt::exact(atoms.into(), decimals)),
+            None => self.amount_of(mint, atoms),
         }
     }
 
@@ -68,8 +78,6 @@ impl Desk {
         };
         let pay_tip = if spend_min == spend_max {
             "Exactly this.".to_string()
-        } else if first.perp.is_some() {
-            "At most this, for exactly the collateral.".to_string()
         } else {
             format!(
                 "At least {}, at most {}: the most adds the rent the venues may charge.",
@@ -138,7 +146,7 @@ impl Desk {
         };
         let mut sheet = review_sheet(if n > 1 { 400. } else { 360. }, title, left, &p);
         if let Some(o) = &perp {
-            sheet = self.perp_rows(sheet, swaps, o, &pay, &pay_tip, &row);
+            sheet = self.perp_rows(sheet, swaps, o, &row);
         } else if alike {
             sheet = sheet
                 .child(row(if n > 1 { "Pay, together" } else { "Pay" }, pay, pay_tip, true))
@@ -169,8 +177,8 @@ impl Desk {
                 let pay = self.amount_of(s.spend_mint.as_deref(), s.spend_max);
                 let receive = self.amount_of(s.receive_mint.as_deref(), s.receive_at_least);
                 let what = match &s.perp {
-                    Some(o) if s.spend_max > 0 => format!("{} · {pay}", perp_label(o)),
-                    Some(o) if o.size_usd_e6 > 0 => format!("{} · {}", perp_label(o), fmt::usd(o.size_usd_e6 as f64 / 1e6)),
+                    Some(o) if s.spend_max > 0 => format!("{} · {}", perp_label(o), self.perp_amount(s.spend_mint.as_deref(), s.spend_max)),
+                    Some(o) if o.size_usd_e6 > 0 => format!("{} · {}", perp_label(o), usd(o.size_usd_e6)),
                     Some(o) => perp_label(o),
                     None => format!("{pay} → ≥ {receive}"),
                 };
@@ -198,12 +206,16 @@ impl Desk {
                         ),
                 );
             }
+            let mut wallets: Vec<&str> = swaps.iter().map(|s| s.wallet.as_str()).collect();
+            wallets.sort_unstable();
+            wallets.dedup();
+            let what = if wallets.len() == n { "wallets" } else { "orders" };
             sheet = sheet.child(
                 v_flex()
                     .pt(px(8.))
                     .border_t_1()
                     .border_color(p.border)
-                    .child(div().pb(px(2.)).text_color(p.muted).child(format!("{n} wallets")))
+                    .child(div().pb(px(2.)).text_color(p.muted).child(format!("{n} {what}")))
                     .child(div().id("review-swaps").max_h(px(200.)).overflow_y_scroll().child(list)),
             );
         }
@@ -261,35 +273,60 @@ impl Desk {
         review_scrim(sheet, &p)
     }
 
-    /// A perp order's rows: its venue instruction as the device read it.
-    /// Several wallets' orders are of one ticket: their sums.
+    /// A perp order's rows: its venue instruction as the device read it, every
+    /// figure in full. Several orders are of one ticket: their sums, and what
+    /// they do not all say is "Several".
     fn perp_rows(
         &self,
         mut sheet: Div,
         swaps: &[Summary],
         o: &PerpOrder,
-        pay: &str,
-        pay_tip: &str,
         row: &dyn Fn(&'static str, String, String, bool) -> Stateful<Div>,
     ) -> Div {
         let n = swaps.len();
-        let sum = |f: fn(&PerpOrder) -> u64| {
-            swaps.iter().filter_map(|s| s.perp.as_ref()).map(f).fold(0u64, u64::saturating_add)
-        };
+        let orders = || swaps.iter().filter_map(|s| s.perp.as_ref());
+        let sum = |f: fn(&PerpOrder) -> u64| orders().map(f).fold(0u64, u64::saturating_add);
+        let each = |f: &dyn Fn(&PerpOrder) -> String| same(orders().map(f));
         let together = if n > 1 { ", together" } else { "" };
         sheet = sheet
-            .child(row("Order", perp_label(o), format!("{} · {:?} transaction", o.venue.name(), swaps[0].version), true))
-            .child(row("Venue", swaps[0].venues.join(" → "), "The venue's program; a keeper executes the order after it lands.".into(), false));
+            .child(row("Order", each(&perp_label), format!("{} · {:?} transaction", o.venue.name(), swaps[0].version), true))
+            .child(match &o.market {
+                Some(_) => {
+                    let of = |f: fn(&PerpMarket) -> &String| each(&|o| o.market.as_ref().map(f).cloned().unwrap_or_default());
+                    row("Market", of(|m| &m.name), of(|m| &m.address), true)
+                }
+                None => row("Market", "Not in the transaction".into(), "GMTrade's cancel names the order alone, by its account.".into(), false),
+            })
+            .child(row(
+                "Venue",
+                same(swaps.iter().map(|s| s.venues.join(" → "))),
+                "The venue's program; a keeper executes the order after it lands.".into(),
+                false,
+            ));
+        if matches!(o.action, PerpAction::Cancel | PerpAction::Update) {
+            sheet = sheet.child(row("Order account", each(&|o| fmt::short_str(&o.order)), each(&|o| o.order.clone()), true));
+        }
         if let Some(position) = o.position.as_deref().filter(|_| n == 1 && !o.action.takes_collateral()) {
             sheet = sheet.child(row("Position", fmt::short_str(position), position.to_string(), false));
         }
         let first = &swaps[0];
         if first.spend_max > 0 {
             let name: &'static str = if n > 1 { "Pay, together" } else { "Pay" };
-            sheet = sheet.child(row(name, pay.to_string(), pay_tip.to_string(), true));
+            let one_mint = swaps.iter().all(|s| s.spend_mint == first.spend_mint && s.receive_mint == first.receive_mint);
+            let atoms = |f: fn(&Summary) -> u64| swaps.iter().map(f).fold(0u64, u64::saturating_add);
+            let (least, most) = (atoms(|s| s.spend_min), atoms(|s| s.spend_max));
+            let (pay, tip) = match (one_mint, least == most) {
+                (false, _) => ("Several".to_string(), "Each order's is below."),
+                (true, true) => (self.perp_amount(first.spend_mint.as_deref(), most), "Exactly this."),
+                (true, false) => (
+                    format!("≤ {}", self.perp_amount(first.spend_mint.as_deref(), most)),
+                    "At most this, for exactly the collateral.",
+                ),
+            };
+            sheet = sheet.child(row(name, pay, tip.into(), true));
             // Funded: the swap buys the collateral the order takes.
-            if first.receive_mint.is_some() {
-                let collateral = self.amount_of(o.mint.as_deref(), sum(|o| o.collateral_atoms));
+            if first.receive_mint.is_some() && one_mint {
+                let collateral = self.perp_amount(o.mint.as_deref(), sum(|o| o.collateral_atoms));
                 sheet = sheet.child(row(
                     "Collateral",
                     collateral,
@@ -299,54 +336,81 @@ impl Desk {
             }
         }
         let size = sum(|o| o.size_usd_e6);
-        if o.entire {
-            sheet = sheet.child(row("Size", "All of the position".into(), "Closes the whole position.".into(), true));
+        if orders().all(|o| o.entire) {
+            let all = if n > 1 { "All of each position" } else { "All of the position" };
+            sheet = sheet.child(row("Size", all.into(), "Closes the whole position.".into(), true));
+        } else if orders().any(|o| o.entire) {
+            sheet = sheet.child(row("Size", "Several".into(), "Each order's is below.".into(), true));
         } else if size > 0 {
             sheet = sheet.child(row(
                 "Size",
-                fmt::usd(size as f64 / 1e6),
+                usd(size),
                 format!("The size the order {}{together}", if o.action.takes_collateral() { "opens" } else { "closes" }),
                 true,
             ));
         }
         let out_usd = sum(|o| o.collateral_usd_e6);
         if out_usd > 0 {
-            sheet = sheet.child(row("Collateral out", fmt::usd(out_usd as f64 / 1e6), "Taken out of the position.".into(), false));
+            sheet = sheet.child(row("Collateral out", usd(out_usd), "Taken out of the position.".into(), false));
         } else if !o.action.takes_collateral() && o.collateral_atoms > 0 {
             sheet = sheet.child(row(
                 "Collateral out",
-                self.amount_of(o.mint.as_deref(), sum(|o| o.collateral_atoms)),
+                self.perp_amount(o.mint.as_deref(), sum(|o| o.collateral_atoms)),
                 "Taken out of the position.".into(),
                 false,
             ));
         }
-        if let Some(t) = o.trigger_price_e6 {
-            let at = match o.trigger_above {
-                Some(true) => format!("≥ {}", fmt::price(t as f64 / 1e6)),
-                Some(false) => format!("≤ {}", fmt::price(t as f64 / 1e6)),
-                None => fmt::price(t as f64 / 1e6),
+        let price = |e12: u128| fmt::exact(e12, 12);
+        if orders().any(|o| o.trigger_price_e12.is_some()) {
+            let at = each(&|o| {
+                let way = match o.trigger_above {
+                    Some(true) => "≥ ",
+                    Some(false) => "≤ ",
+                    None => "",
+                };
+                o.trigger_price_e12.map_or_else(|| "None".into(), |t| format!("{way}{}", price(t)))
+            });
+            let tip = match o.action {
+                PerpAction::LimitIncrease => "The keeper opens once the oracle's price is there.",
+                PerpAction::Update => "The order's new price.",
+                _ => "The keeper closes once the oracle's price is there.",
             };
-            sheet = sheet.child(row("Trigger", at, "The keeper closes once the oracle's price crosses it.".into(), false));
+            sheet = sheet.child(row("Trigger", at, tip.into(), true));
         }
-        if let Some(l) = o.price_limit_e6.filter(|l| *l > 0) {
-            sheet = sheet.child(row(
-                "Worst price",
-                fmt::price(l as f64 / 1e6),
-                "The keeper fills at the oracle's price, and not past this.".into(),
-                false,
-            ));
+        if orders().any(|o| o.price_limit_e12.is_some() || o.action.closes()) {
+            let tip = if o.price_limit_e12.is_some() {
+                "The keeper fills at the oracle's price, and not past this."
+            } else {
+                "The keeper fills at the oracle's price, whatever it is then."
+            };
+            sheet = sheet.child(row("Worst price", each(&|o| o.price_limit_e12.map_or_else(|| "None".into(), price)), tip.into(), false));
         }
         let keeper = sum(|o| o.execution_lamports);
         if keeper > 0 {
             sheet = sheet.child(row(
                 "Keeper fee",
-                format!("≤ {} SOL", fmt::atoms(keeper, 9)),
+                format!("≤ {} SOL", fmt::exact(keeper.into(), 9)),
                 "Held by the order for its execution: what the keeper does not use comes back.".into(),
                 false,
             ));
         }
         sheet
     }
+}
+
+/// What they all say, or "Several".
+fn same(mut said: impl Iterator<Item = String>) -> String {
+    let first = said.next().unwrap_or_default();
+    if said.all(|s| s == first) {
+        first
+    } else {
+        "Several".into()
+    }
+}
+
+/// Dollars with six decimals, every digit.
+fn usd(e6: u64) -> String {
+    format!("${}", fmt::exact(e6.into(), 6))
 }
 
 /// **A review's sheet**, `width` wide: its title by the shield, and the
@@ -432,9 +496,10 @@ pub fn perp_label(o: &PerpOrder) -> String {
         PerpAction::Decrease if o.entire => format!("Close{side}"),
         PerpAction::Decrease => format!("Reduce{side}"),
         PerpAction::RemoveCollateral => "Remove collateral".into(),
+        // Jupiter's: a long takes its profit above, a short below.
         PerpAction::Trigger => match o.trigger_above {
-            Some(true) => "Close above a price".into(),
-            Some(false) => "Close below a price".into(),
+            Some(above) if above == (o.side == Some(PerpSide::Long)) => format!("Take profit{side}"),
+            Some(_) => format!("Stop loss{side}"),
             None => "Trigger close".into(),
         },
         PerpAction::TakeProfit => format!("Take profit{side}"),

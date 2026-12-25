@@ -48,17 +48,17 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::connection::Connection;
 use crate::api::{Answer, TapeEvent};
-use crate::book::{Book, Touched, HUB_MINTS};
+use crate::book::{Account, Book, Touched, HUB_MINTS};
 use crate::build::{ata_hints, build, gather, trader_reads, BuildAsk, Gather};
 use crate::catchup::{self, CatchUp, Missed, Since};
-use crate::perp::{PerpAsk, PerpWatch, Placed};
+use crate::perp::{position_e6, Known, PerpAccounts, PerpAsk, PerpBuilt, PerpWatch, Placed};
 use crate::plan::{Plan, PlanView, RECHECK};
 use crate::query::{Queries, Query, Snapshot, Tape, TapeLog};
 use crate::route::{route, Ask, NoRoute, Route, ROUTE_MIDDLES};
 use crate::rpc::{Http, ACCOUNTS_PER_CALL};
 use crate::transfer::SendAsk;
 use crate::wallets::{self, Balances, TOKEN_PROGRAMS};
-use dad_vault::Device;
+use dad_vault::{Device, PerpOrder, Policy};
 
 /// What a swap bids and how it is sent: set in the window's Settings, kept
 /// in [`settings_path`] (`connection`). [`Engine::configure`] changes them
@@ -251,6 +251,9 @@ type Leg = (Address, Ask, watch::Sender<Progress>);
 
 /// A wallet's perp order, where it is told, and where its build is.
 type PerpLeg = (Address, PerpAsk, watch::Sender<Progress>, watch::Sender<Option<Placed>>);
+
+/// A perp order built: its bytes, the answer, and what the device reads in them.
+type PerpRead = (Vec<u8>, PerpBuilt, PerpOrder);
 
 enum Cmd {
     Swap(Vec<Leg>),
@@ -1873,9 +1876,10 @@ async fn confirm(shared: &Shared, http: &Http, mine: &Tape, mut after: u64, s: &
 // perp orders
 // ---------------------------------------------------------------------
 
-/// Build every order on the server, have the device read and sign them in
-/// one review, send them together, follow each by its status: no tape
-/// carries a request (a keeper's fill comes later, on the market's).
+/// Build every order on the server, hold what the device reads in each to
+/// what was asked, have the device sign them in one review, send them
+/// together, follow each by its status: no tape carries a request (a keeper's
+/// fill comes later, on the market's).
 async fn perp(shared: Arc<Shared>, http: Http, legs: Vec<PerpLeg>) {
     let fail = |why: String| Progress::Failed { signature: None, why };
     let priority_lamports = shared.cfg.borrow().priority_lamports;
@@ -1883,17 +1887,47 @@ async fn perp(shared: Arc<Shared>, http: Http, legs: Vec<PerpLeg>) {
     let builds =
         futures_util::future::join_all(legs.iter().map(|(wallet, ask, ..)| http.build_perp(wallet, ask, priority_lamports))).await;
     let b64 = base64::engine::general_purpose::STANDARD;
-    // The orders that built: their wallet, bytes, last block, and watch.
+    // Each order as the device will read it, whatever its caps: those are
+    // the device's to say.
+    let caps = Policy { max_priority_lamports: u64::MAX, max_slippage_bps: 10_000 };
+    let read: Vec<Result<PerpRead, String>> = legs
+        .iter()
+        .zip(builds)
+        .map(|((wallet, ..), b)| {
+            let b = b?;
+            let wire = b64.decode(&b.transaction).map_err(|_| "buildPerp: the transaction is not base64")?;
+            let read = dad_vault::sign::inspect(&wallet.to_bytes(), &wire, &caps).map_err(|e| e.to_string())?;
+            let order = read.perp.ok_or("buildPerp: the transaction is not a perp order")?;
+            Ok((wire, b, order))
+        })
+        .collect();
+    // The positions a close is a part of, for its size.
+    let closed = |o: &PerpOrder| o.position.as_ref().filter(|_| o.action.closes() && !o.entire).and_then(|p| p.parse().ok());
+    let positions: Vec<Address> = read.iter().flatten().filter_map(|(.., o)| closed(o)).collect();
+    let held: HashMap<Address, Account> = if positions.is_empty() {
+        HashMap::new()
+    } else {
+        http.accounts(&positions).await.unwrap_or_default().into_iter().collect()
+    };
+    // The orders that are the ones asked: their wallet, bytes, last block,
+    // and watch.
     let mut ready = Vec::with_capacity(legs.len());
-    for ((wallet, _, tx, placed), b) in legs.into_iter().zip(builds) {
-        let unsigned = b.and_then(|b| match b64.decode(&b.transaction) {
-            Ok(wire) => Ok((wire, b)),
-            Err(_) => Err("buildPerp: the transaction is not base64".to_string()),
+    for ((wallet, ask, tx, placed), r) in legs.into_iter().zip(read) {
+        let checked = r.and_then(|(wire, b, order)| {
+            let position_e6 = closed(&order).and_then(|p| match held.get(&p)? {
+                Account::Present { account, .. } => position_e6(&wallet, account),
+                Account::Absent { .. } => None,
+            });
+            let mark = b.quote.as_ref().map(|q| q.mark.price_usd);
+            ask.check(&order, Known { position_e6, mark })?;
+            Ok((wire, b, order))
         });
-        match unsigned {
-            Ok((wire, b)) => {
+        match checked {
+            Ok((wire, b, order)) => {
                 let _ = placed.send(Some(Placed {
-                    accounts: b.accounts,
+                    // The device's reading, not the answer's word: a cancel
+                    // will name this order.
+                    accounts: PerpAccounts { position: order.position, order: Some(order.order) },
                     quote: b.quote,
                     venue_form: b.venue_form,
                 }));

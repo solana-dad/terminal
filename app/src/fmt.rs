@@ -53,6 +53,17 @@ pub fn atoms(a: u64, decimals: u8) -> String {
     }
 }
 
+/// Atoms as a decimal, every digit of it: what a signature is given for.
+pub fn exact(a: u128, decimals: u8) -> String {
+    let scale = 10u128.pow(decimals as u32);
+    let (int, frac) = (group(&(a / scale).to_string()), a % scale);
+    if frac == 0 {
+        return int;
+    }
+    let f = format!("{frac:0width$}", width = decimals as usize);
+    format!("{int}.{}", f.trim_end_matches('0'))
+}
+
 /// Atoms as a plain decimal for an input field: no grouping, every digit.
 pub fn atoms_plain(a: u64, decimals: u8) -> String {
     let scale = 10u128.pow(decimals as u32);
@@ -452,6 +463,15 @@ pub fn no_route(e: &NoRoute) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_figure_signed_for_keeps_every_digit() {
+        assert_eq!(exact(5_945_554_000_000, 12), "5.945554");
+        assert_eq!(exact(3_282_316_821, 6), "3,282.316821");
+        assert_eq!(exact(163_651_976, 9), "0.163651976");
+        assert_eq!(exact(20_000_000, 6), "20");
+        assert_eq!(exact(1, 12), "0.000000000001");
+    }
 
     #[test]
     fn amounts_go_to_atoms_and_back() {

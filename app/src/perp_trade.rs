@@ -450,7 +450,10 @@ impl Desk {
     }
 
     fn perp_ask(&self, market: &str, op: PerpOp, side: PerpSide) -> PerpAsk {
-        PerpAsk::new(market, op, side, self.perp_trade.slippage_bps)
+        PerpAsk {
+            seen_price: self.perp_market(market).and_then(|m| m.mark),
+            ..PerpAsk::new(market, op, side, self.perp_trade.slippage_bps)
+        }
     }
 
     fn perp_open(&mut self, market: &str, cx: &mut Context<Self>) {
@@ -961,7 +964,14 @@ impl Desk {
                     .justify_between()
                     .gap(px(8.))
                     .tip(format!("{}\n{}", r.order, self.own_label(&r.wallet).unwrap_or_default()))
-                    .child(div().min_w_0().truncate().text_color(p.text).child(r.what.clone()))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .child(div().min_w_0().truncate().text_color(p.text).child(r.what.clone()))
+                            // What its cancel's review will name.
+                            .child(div().flex_none().text_color(p.faint).child(fmt::short_str(&r.order))),
+                    )
                     .child(
                         ui::button_sized(
                             ("perp-cancel", i),
