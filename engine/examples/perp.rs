@@ -7,8 +7,8 @@
 //! ```
 //!
 //! The keys: `collateral`, `leverage`, `price` (a limit's or a trigger's),
-//! `trigger` (`tp` | `sl`), `close` (bps), `amount` (USD), `order`, `pay`
-//! (`SOL` or a mint), `mark`, `slippage` (bps).
+//! `trigger` (`tp` | `sl`), `close` (bps), `amount` (USD), `order`,
+//! `position`, `pay` (`SOL` or a mint), `slippage` (bps).
 
 use base64::Engine as _;
 use dad_desktop_engine::rpc::Http;
@@ -47,7 +47,7 @@ async fn main() {
             "amount" => ask.amount_usd = Some(num()),
             "order" => ask.order = Some(v.to_string()),
             "pay" => ask.funding_mint = Some(v.to_string()),
-            "mark" => ask.mark_price = Some(num()),
+            "position" => ask.position = Some(v.to_string()),
             "slippage" => ask.slippage_bps = num() as u32,
             k => panic!("no key {k}"),
         }

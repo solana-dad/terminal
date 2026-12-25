@@ -90,12 +90,13 @@ pub struct PerpAsk {
     pub amount_usd: Option<f64>,
     /// The resting order of a cancel or an update.
     pub order: Option<String>,
+    /// The position a close or a trigger is on, by its account: GMTrade keeps
+    /// one per collateral, so a wallet can have two on one market and side,
+    /// and an ask that names neither is refused.
+    pub position: Option<String>,
     /// What the wallet pays the collateral with: `None` for the collateral
     /// itself (native SOL for wSOL), `SOL`, or a mint.
     pub funding_mint: Option<String>,
-    /// The asset's price, for a venue whose oracle on chain is older than
-    /// it accepts; ignored where it is fresh.
-    pub mark_price: Option<f64>,
     pub slippage_bps: u32,
 }
 
@@ -113,8 +114,8 @@ impl PerpAsk {
             close_bps: None,
             amount_usd: None,
             order: None,
+            position: None,
             funding_mint: None,
-            mark_price: None,
             slippage_bps,
         }
     }
@@ -138,10 +139,8 @@ impl PerpAsk {
         if let Some(l) = self.leverage {
             p.insert("leverage".into(), json!(decimal(l, 2)));
         }
-        for (k, v) in [("triggerPrice", self.trigger_price), ("markPrice", self.mark_price)] {
-            if let Some(v) = v.filter(|v| v.is_finite() && *v > 0.).and_then(price) {
-                p.insert(k.into(), json!(v));
-            }
+        if let Some(v) = self.trigger_price.and_then(price_taken) {
+            p.insert("triggerPrice".into(), json!(usd(v)));
         }
         if let Some(t) = self.trigger {
             p.insert(
@@ -157,6 +156,9 @@ impl PerpAsk {
         }
         if let Some(o) = &self.order {
             p.insert("order".into(), json!(o));
+        }
+        if let Some(v) = &self.position {
+            p.insert("position".into(), json!(v));
         }
         if let Some(m) = &self.funding_mint {
             p.insert("fundingMint".into(), json!(m));
@@ -180,10 +182,12 @@ fn usd(v: f64) -> String {
     decimal(v, 6)
 }
 
-/// A price as `buildPerp` reads it: dollars too, six decimals at most, so a
-/// price under a millionth of a dollar is not one it takes.
-fn price(v: f64) -> Option<String> {
-    Some(usd(v)).filter(|s| s != "0")
+/// The price `buildPerp` takes for `v`: dollars too, six decimals at most, so
+/// what is shown is what is sent, and a price under a millionth of a dollar is
+/// not one it takes.
+pub fn price_taken(v: f64) -> Option<f64> {
+    let taken = (v * 1e6).round() / 1e6;
+    (taken.is_finite() && taken > 0.).then_some(taken)
 }
 
 /// The mark an open or a limit is sized on.
@@ -191,7 +195,8 @@ fn price(v: f64) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct PerpMark {
     pub price_usd: f64,
-    /// `doves`, `chainlink` or `client`.
+    /// `doves` (Jupiter's oracle), `chainlink` (GMTrade's feed), or `venue`:
+    /// what GMTrade's keeper executes at now, its feed being older.
     pub source: String,
 }
 
@@ -204,7 +209,9 @@ pub struct PerpQuote {
     pub collateral_amount: String,
     pub notional_usd_e6: u64,
     pub leverage_bps: u64,
+    /// The opening's fee, at most.
     pub fee_usd_e6: Option<u64>,
+    /// `None` where no price liquidates the position.
     pub est_liquidation_e6: Option<u64>,
 }
 
@@ -260,30 +267,31 @@ mod tests {
         let mut a = PerpAsk::new("7xS2", PerpOp::Open, PerpSide::Long, 100);
         a.collateral_usd = Some(10.);
         a.leverage = Some(2.5);
-        a.mark_price = Some(0.0000123456);
         a.funding_mint = Some("SOL".into());
         let p = a.params(&Address::default(), 20_000);
         assert_eq!(p["op"], "open");
         assert_eq!(p["side"], "long");
         assert_eq!(p["collateralUsd"], "10");
         assert_eq!(p["leverage"], "2.5");
-        assert_eq!(p["markPrice"], "0.000012");
         assert_eq!(p["prioritizationFeeLamports"], 20_000);
         assert_eq!(p["fundingMint"], "SOL");
-        assert!(p.get("triggerPrice").is_none() && p.get("closeBps").is_none());
+        assert!(p.get("triggerPrice").is_none() && p.get("closeBps").is_none() && p.get("position").is_none());
 
         let mut t = PerpAsk::new("M", PerpOp::Tpsl, PerpSide::Short, 50);
         t.trigger = Some(Trigger::StopLoss);
         t.trigger_price = Some(123.456789123);
         t.close_bps = Some(20_000);
+        t.position = Some("9kLu".into());
         let p = t.params(&Address::default(), 0);
         assert_eq!((p["trigger"].as_str(), p["triggerPrice"].as_str()), (Some("sl"), Some("123.456789")));
         assert_eq!(p["closeBps"], 10_000);
+        assert_eq!(p["position"], "9kLu");
         assert!(p.get("prioritizationFeeLamports").is_none());
 
         // Under a millionth: no price it takes.
-        t.mark_price = Some(4e-7);
-        assert!(t.params(&Address::default(), 0).get("markPrice").is_none());
+        t.trigger_price = Some(4e-7);
+        assert!(t.params(&Address::default(), 0).get("triggerPrice").is_none());
+        assert_eq!(price_taken(0.0000039512), Some(0.000004), "what is sent, and what is shown");
     }
 
     #[test]
@@ -301,5 +309,18 @@ mod tests {
         assert_eq!(b.accounts.order.as_deref(), Some("A4sg"));
         let q = b.quote.unwrap();
         assert_eq!((q.mark.source.as_str(), q.notional_usd_e6, q.fee_usd_e6), ("doves", 20_000_000, Some(12_000)));
+
+        // GMTrade sized on its keeper's price, at a leverage no price liquidates.
+        let b: PerpBuilt = serde_json::from_value(json!({
+            "transaction": "AQ==", "lastValidBlockHeight": 433470002,
+            "accounts": {"order": "A4sg", "position": "9kLu"},
+            "quote": {"collateralAmount": "20000000", "collateralMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "collateralUsdE6": 20000000, "feeUsdE6": 12000, "closeFeeUsdE6": 12000, "leverageBps": 10000,
+                "mark": {"priceE6": 61666820, "priceUsd": 61.66682, "slot": 485702473, "source": "venue"},
+                "notionalUsdE6": 20000000}
+        }))
+        .unwrap();
+        let q = b.quote.unwrap();
+        assert_eq!((q.mark.source.as_str(), q.fee_usd_e6, q.est_liquidation_e6), ("venue", Some(12_000), None));
     }
 }

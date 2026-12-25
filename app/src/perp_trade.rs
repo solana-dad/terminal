@@ -9,9 +9,11 @@
 //! together. What lands is an order: a keeper executes it at the venue's
 //! oracle, and its fill comes on the market's tape.
 //!
-//! The wallets' positions are read from their fills on the market (no
-//! method lists positions): a close, a take-profit or a stop-loss asks the
-//! server, which reads the position on chain and says when there is none.
+//! The wallets' positions are added up from their fills on the market, each
+//! by its account: a close, a take-profit or a stop-loss names it to the
+//! server, which reads it on chain and says when it is not there. GMTrade
+//! keeps one per collateral, so a wallet can have two on one side: each has
+//! its row, its close and its triggers.
 //! The limits and triggers placed here rest on the venue until they fill
 //! or are cancelled, and are listed for a cancel while the window is open.
 
@@ -19,6 +21,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use dad_desktop_engine::api::{Answer, Trade};
+use dad_desktop_engine::perp::price_taken;
 use dad_desktop_engine::{Address, Lane, PerpAsk, PerpOp, PerpSide, PerpWatch, Placed, Progress, Query, Trigger, USDC, WSOL};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -132,6 +135,8 @@ pub struct Resting {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Position {
     pub wallet: String,
+    /// Its account, when the fills name it.
+    pub account: Option<String>,
     pub side: PerpSide,
     pub size_usd: f64,
     /// The size-weighted price of its opens and adds.
@@ -220,6 +225,11 @@ fn read_usd(text: &str) -> Option<f64> {
     (v.is_finite() && v > 0.).then_some(v)
 }
 
+/// A price typed, as `buildPerp` takes it: what the words show is what is sent.
+fn read_price(text: &str) -> Option<f64> {
+    read_usd(text).and_then(price_taken)
+}
+
 /// The positions one wallet's fills on one market leave open, by position
 /// account, oldest fill first.
 pub fn positions(wallet: &str, fills: &[Trade]) -> Vec<Position> {
@@ -233,6 +243,7 @@ pub fn positions(wallet: &str, fills: &[Trade]) -> Vec<Position> {
         let delta = leg.size_e6.unwrap_or(0.) / 1e6;
         let p = by.entry(key).or_insert_with(|| Position {
             wallet: wallet.to_string(),
+            account: leg.position.clone(),
             side,
             size_usd: 0.,
             entry: 0.,
@@ -257,6 +268,12 @@ pub fn positions(wallet: &str, fills: &[Trade]) -> Vec<Position> {
     let mut out: Vec<Position> = by.into_values().filter(|p| p.size_usd >= 0.01).collect();
     out.sort_by(|a, b| b.size_usd.total_cmp(&a.size_usd));
     out
+}
+
+/// `what` an order does, with the account of the position it is on: the
+/// wallet has two on that side.
+fn on_position(what: &str, account: &str) -> String {
+    format!("{what} · {}", fmt::short_str(account))
 }
 
 /// What the desk knows of the market on screen.
@@ -405,14 +422,19 @@ impl Desk {
         let legs: Vec<_> = asks.iter().filter_map(|(w, a)| Some((w.parse().ok()?, a.clone()))).collect();
         let jupiter = !self.perp_market(&asks[0].1.market).is_some_and(|m| m.gmtrade());
         let watches = self.engine.perp(legs.clone());
+        let wallets: Vec<Address> = legs.iter().map(|(w, _)| *w).collect();
         self.perp_trade.sending = legs
             .into_iter()
             .zip(watches)
             .map(|((wallet, ask), watch): (_, PerpWatch)| {
                 let progress = watch.progress.borrow().clone();
+                let two = wallets.iter().filter(|w| **w == wallet).count() > 1;
                 Sending {
                     wallet: wallet.to_string(),
-                    what: what.clone(),
+                    what: match ask.position.as_deref().filter(|_| two) {
+                        Some(account) => on_position(&what, account),
+                        None => what.clone(),
+                    },
                     op: ask.op,
                     side: ask.side,
                     market: ask.market,
@@ -427,10 +449,8 @@ impl Desk {
         cx.notify();
     }
 
-    fn perp_ask(&self, market: &str, op: PerpOp, side: PerpSide, info: &MarketInfo) -> PerpAsk {
-        let mut a = PerpAsk::new(market, op, side, self.perp_trade.slippage_bps);
-        a.mark_price = info.mark;
-        a
+    fn perp_ask(&self, market: &str, op: PerpOp, side: PerpSide) -> PerpAsk {
+        PerpAsk::new(market, op, side, self.perp_trade.slippage_bps)
     }
 
     fn perp_open(&mut self, market: &str, cx: &mut Context<Self>) {
@@ -438,12 +458,12 @@ impl Desk {
         let t = &self.perp_trade;
         let Some(collateral) = read_usd(&self.perp_fields.collateral.read(cx).value()) else { return };
         let limit = t.kind == Kind::Limit && info.gmtrade();
-        let price = read_usd(&self.perp_fields.price.read(cx).value());
+        let price = read_price(&self.perp_fields.price.read(cx).value());
         if limit && price.is_none() {
             return;
         }
         let side = t.side;
-        let mut ask = self.perp_ask(market, if limit { PerpOp::Limit } else { PerpOp::Open }, side, &info);
+        let mut ask = self.perp_ask(market, if limit { PerpOp::Limit } else { PerpOp::Open }, side);
         ask.collateral_usd = Some(collateral);
         ask.leverage = Some(t.leverage);
         ask.funding_mint = Some(t.pay.mint());
@@ -455,41 +475,45 @@ impl Desk {
         self.perp_send(asks, what, cx);
     }
 
-    /// The wallets an order on a position of `side` goes to: those whose
-    /// fills show one, else every wallet that trades (the server reads the
-    /// chain and says when there is none).
-    fn holders(&self, market: &str, side: PerpSide) -> Vec<String> {
-        let with: Vec<String> = self
+    /// The positions of `side` a trigger goes to, a wallet and the account of
+    /// one of its positions each, as the fills show them; without any, every
+    /// wallet that trades, and the server finds its position or says there is
+    /// none.
+    fn holders(&self, market: &str, side: PerpSide) -> Vec<(String, Option<String>)> {
+        let with: Vec<(String, Option<String>)> = self
             .perp_positions(market)
             .into_iter()
             .filter(|p| p.side == side)
-            .map(|p| p.wallet)
+            .map(|p| (p.wallet, p.account))
             .collect();
         if with.is_empty() {
-            self.trading()
+            self.trading().into_iter().map(|w| (w, None)).collect()
         } else {
             with
         }
     }
 
-    fn perp_close(&mut self, market: &str, side: PerpSide, bps: u32, cx: &mut Context<Self>) {
-        let Some(info) = self.perp_market(market) else { return };
-        let mut ask = self.perp_ask(market, PerpOp::Close, side, &info);
+    /// Close `bps` of one position; `two`: its wallet has another on that side.
+    fn perp_close(&mut self, market: &str, pos: &Position, two: bool, bps: u32, cx: &mut Context<Self>) {
+        let mut ask = self.perp_ask(market, PerpOp::Close, pos.side);
         ask.close_bps = Some(bps);
-        let what = if bps >= 10_000 { format!("Close {}", side_label(side).to_lowercase()) } else { format!("Close {}%", bps / 100) };
-        let asks = self.holders(market, side).into_iter().map(|w| (w, ask.clone())).collect();
-        self.perp_send(asks, what, cx);
+        ask.position.clone_from(&pos.account);
+        let side = side_label(pos.side).to_lowercase();
+        let mut what = if bps >= 10_000 { format!("Close {side}") } else { format!("Close {}% of the {side}", bps / 100) };
+        if let Some(account) = pos.account.as_deref().filter(|_| two) {
+            what = on_position(&what, account);
+        }
+        self.perp_send(vec![(pos.wallet.clone(), ask)], what, cx);
     }
 
     fn perp_tpsl(&mut self, market: &str, trigger: Trigger, cx: &mut Context<Self>) {
-        let Some(info) = self.perp_market(market) else { return };
         let field = match trigger {
             Trigger::TakeProfit => &self.perp_fields.take_profit,
             Trigger::StopLoss => &self.perp_fields.stop_loss,
         };
-        let Some(price) = read_usd(&field.read(cx).value()) else { return };
+        let Some(price) = read_price(&field.read(cx).value()) else { return };
         let side = self.perp_trade.side;
-        let mut ask = self.perp_ask(market, PerpOp::Tpsl, side, &info);
+        let mut ask = self.perp_ask(market, PerpOp::Tpsl, side);
         ask.trigger = Some(trigger);
         ask.trigger_price = Some(price);
         ask.close_bps = Some(10_000);
@@ -502,14 +526,17 @@ impl Desk {
             side_label(side).to_lowercase(),
             fmt::price(price)
         );
-        let asks = self.holders(market, side).into_iter().map(|w| (w, ask.clone())).collect();
+        let asks = self
+            .holders(market, side)
+            .into_iter()
+            .map(|(w, position)| (w, PerpAsk { position, ..ask.clone() }))
+            .collect();
         self.perp_send(asks, what, cx);
     }
 
     fn perp_cancel(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(r) = self.perp_trade.resting.get(i).cloned() else { return };
-        let Some(info) = self.perp_market(&r.market) else { return };
-        let mut ask = self.perp_ask(&r.market, PerpOp::Cancel, r.side, &info);
+        let mut ask = self.perp_ask(&r.market, PerpOp::Cancel, r.side);
         ask.order = Some(r.order.clone());
         self.perp_send(vec![(r.wallet.clone(), ask)], format!("Cancel: {}", r.what), cx);
     }
@@ -718,7 +745,7 @@ impl Desk {
 
         // The figures under the fields.
         let collateral = read_usd(&self.perp_fields.collateral.read(cx).value());
-        let limit_price = read_usd(&self.perp_fields.price.read(cx).value());
+        let limit_price = read_price(&self.perp_fields.price.read(cx).value());
         let mut rows = v_flex().gap(px(4.)).font_features(ui::tabular());
         rows = rows
             .child(order::figure(
@@ -731,11 +758,12 @@ impl Desk {
         // The last open's quote, as the server sized it.
         if let Some(q) = t.sending.iter().find_map(|s| s.placed.as_ref().and_then(|p| p.quote.clone())) {
             rows = rows.child(order::figure("Sized on", format!("{} · {}", fmt::price(q.mark.price_usd), q.mark.source), p.muted, &p));
-            if let Some(liq) = q.est_liquidation_e6 {
-                rows = rows.child(order::figure("Liquidation, est.", fmt::price(liq as f64 / 1e6), p.warning, &p));
-            }
+            rows = rows.child(match q.est_liquidation_e6 {
+                Some(liq) => order::figure("Liquidation, est.", fmt::price(liq as f64 / 1e6), p.warning, &p),
+                None => order::figure("Liquidation, est.", "At no price", p.muted, &p),
+            });
             if let Some(fee) = q.fee_usd_e6 {
-                rows = rows.child(order::figure("Opening fee", fmt::usd(fee as f64 / 1e6), p.muted, &p));
+                rows = rows.child(order::figure("Opening fee, at most", fmt::usd(fee as f64 / 1e6), p.muted, &p));
             }
         }
 
@@ -804,9 +832,10 @@ impl Desk {
         }
         for (i, pos) in positions.iter().enumerate() {
             let tone = if pos.side == PerpSide::Long { p.up() } else { p.down() };
-            let s = pos.side;
+            let two = positions.iter().filter(|o| o.wallet == pos.wallet && o.side == pos.side).count() > 1;
+            let named = pos.account.as_deref().filter(|_| two).map(fmt::short_str);
             let closes = [2_500u32, 5_000, 10_000].into_iter().enumerate().map(|(j, bps)| {
-                let id = market.to_string();
+                let (id, pos) = (market.to_string(), pos.clone());
                 ui::button_sized(
                     ("perp-close", i * 3 + j),
                     if bps == 10_000 { "Close".to_string() } else { format!("{}%", bps / 100) },
@@ -816,7 +845,7 @@ impl Desk {
                     enabled,
                 )
                 .font_features(ui::tabular())
-                    .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.perp_close(&id, s, bps, cx))))
+                    .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.perp_close(&id, &pos, two, bps, cx))))
             });
             list = list.child(
                 v_flex()
@@ -840,7 +869,22 @@ impl Desk {
                             )
                             .child(div().text_color(p.faint).truncate().child(self.own_label(&pos.wallet).unwrap_or_default())),
                     )
-                    .child(h_flex().gap(px(4.)).justify_end().children(closes)),
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            // Two on one side: which one this is.
+                            .child(div().flex_1().text_color(p.body).children(named))
+                            .children(closes),
+                    ),
+            );
+        }
+        if !positions.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.faint)
+                    .child("25% and 50% close part of the size and settle its profit or loss: the collateral stays behind the rest."),
             );
         }
         let id_tp = market.to_string();
@@ -950,7 +994,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{positions, read_usd};
+    use super::{positions, read_price, read_usd};
     use dad_desktop_engine::api::{PerpLeg, Trade};
     use dad_desktop_engine::PerpSide;
 
@@ -982,6 +1026,24 @@ mod tests {
         assert_eq!(open.len(), 1, "the short closed");
         assert_eq!((open[0].side, open[0].size_usd), (PerpSide::Long, 150.));
         assert!((open[0].entry - 110.).abs() < 1e-9, "weighted by size: {}", open[0].entry);
+    }
+
+    #[test]
+    fn two_positions_on_one_side_are_two_each_by_its_account() {
+        let fills = vec![
+            fill(1, "long", "open", 100., 100., "in SOL"),
+            fill(2, "long", "open", 40., 110., "in USDC"),
+            fill(3, "long", "reduce", 25., 120., "in SOL"),
+        ];
+        let open: Vec<_> = positions("W", &fills).into_iter().map(|p| (p.account.unwrap(), p.size_usd, p.entry)).collect();
+        assert_eq!(open, vec![("in SOL".to_string(), 75., 100.), ("in USDC".to_string(), 40., 110.)]);
+    }
+
+    #[test]
+    fn a_price_is_shown_as_it_is_sent() {
+        assert_eq!(read_price("0.0000039512"), Some(0.000004));
+        assert_eq!(read_price("123,45"), Some(123.45));
+        assert_eq!(read_price("0.0000001"), None);
     }
 
     #[test]

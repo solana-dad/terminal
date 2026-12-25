@@ -68,6 +68,8 @@ impl Desk {
         };
         let pay_tip = if spend_min == spend_max {
             "Exactly this.".to_string()
+        } else if first.perp.is_some() {
+            "At most this, for exactly the collateral.".to_string()
         } else {
             format!(
                 "At least {}, at most {}: the most adds the rent the venues may charge.",
@@ -172,6 +174,12 @@ impl Desk {
                     Some(o) => perp_label(o),
                     None => format!("{pay} → ≥ {receive}"),
                 };
+                // Two orders of one wallet: which position each is on.
+                let two = swaps.iter().filter(|o| o.wallet == s.wallet).count() > 1;
+                let what = match s.perp.as_ref().and_then(|o| o.position.as_deref()).filter(|_| two) {
+                    Some(position) => format!("{what} · {}", fmt::short_str(position)),
+                    None => what,
+                };
                 list = list.child(
                     h_flex()
                         .id(("review-swap", i))
@@ -272,6 +280,9 @@ impl Desk {
         sheet = sheet
             .child(row("Order", perp_label(o), format!("{} · {:?} transaction", o.venue.name(), swaps[0].version), true))
             .child(row("Venue", swaps[0].venues.join(" → "), "The venue's program; a keeper executes the order after it lands.".into(), false));
+        if let Some(position) = o.position.as_deref().filter(|_| n == 1 && !o.action.takes_collateral()) {
+            sheet = sheet.child(row("Position", fmt::short_str(position), position.to_string(), false));
+        }
         let first = &swaps[0];
         if first.spend_max > 0 {
             let name: &'static str = if n > 1 { "Pay, together" } else { "Pay" };
