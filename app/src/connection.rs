@@ -15,8 +15,7 @@ impl Desk {
         if connection == self.prefs.dad {
             return;
         }
-        self.prefs.dad = connection.clone();
-        self.prefs.save();
+        self.prefs.set_dad(connection.clone());
         self.engine.set_connection(connection);
         self.plan = self.engine.plan();
         cx.notify();

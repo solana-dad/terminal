@@ -76,7 +76,7 @@ whole, so the vault, the settings and the tracked wallets carry over.
 | File | What it holds |
 | --- | --- |
 | `vault.json` | Your wallets, encrypted with your password. Back it up. |
-| `desktop.json` | Settings: the connection (your solana.dad key and RPC), the signer's caps, the theme, tabs, tracked wallets. In the clear but readable by you alone; it holds no wallet key. |
+| `desktop.json` | Settings: the connection (your solana.dad key and RPC), the signer's caps, the theme, tabs, tracked wallets. In the clear but readable by you alone; it holds no wallet key. A file that does not read is kept beside it as `desktop.unread`; a key or RPC you change or take out in Settings goes from there too. |
 | `tracker.json` | What tracked wallets did. |
 
 The vault opens at start: create it on the first run (a password of 8 or

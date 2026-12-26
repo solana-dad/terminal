@@ -682,6 +682,69 @@ fn keep_beside(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// **A secret taken out of the file at `path` goes from the copies kept
+/// beside it too** (`<name>.unread`, `<name>.unread2`…): what each says
+/// under one of `names`, and `value` wherever it stands. They are read as
+/// text, for a copy is one that did not read; the rest of it stays.
+pub fn blank_beside(path: &Path, names: &[&str], value: &str) -> std::io::Result<()> {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else { return Ok(()) };
+    let copy = format!("{}.unread", stem.to_string_lossy());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|n| n.strip_prefix(&copy));
+        if !number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let kept = fs::read(entry.path())?;
+        let blank = blanked(&kept, names, value);
+        if blank != kept {
+            write_private(&entry.path(), &blank)?;
+        }
+    }
+    Ok(())
+}
+
+/// `text` with nothing between the quotes that follow each of `names`, cut
+/// short or not, and without `value`.
+fn blanked(text: &[u8], names: &[&str], value: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if value.len() >= SECRET && rest.starts_with(value.as_bytes()) {
+            at += value.len();
+        } else if let Some(opens) = names.iter().find_map(|name| value_of(rest, name)) {
+            out.extend_from_slice(&rest[..opens]);
+            at += opens;
+            while at < text.len() && text[at] != b'"' {
+                at += if text[at] == b'\\' { 2 } else { 1 };
+            }
+            // The quote that closes it, which opens no name.
+            out.extend(text.get(at));
+            at += 1;
+        } else {
+            out.push(text[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// The least a secret is long: a shorter one is not looked for in a text,
+/// where it would be found in other words.
+const SECRET: usize = 8;
+
+/// Where the text value of `name` starts, past its quote, in a `text` that
+/// starts with `"name":`.
+fn value_of(text: &[u8], name: &str) -> Option<usize> {
+    let past = |at: usize| at + text[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let named = text.strip_prefix(b"\"")?.strip_prefix(name.as_bytes())?;
+    let colon = past(text.len() - named.strip_prefix(b"\"")?.len());
+    let opens = past((text.get(colon) == Some(&b':')).then_some(colon + 1)?);
+    (text.get(opens) == Some(&b'"')).then_some(opens + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +777,40 @@ mod tests {
         assert!(write_private(&path, b"[]").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"not json");
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_secret_taken_out_goes_from_the_copies_beside() {
+        let path = temp_path("blank");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let cases = [
+            // Another version's, with another key; the escaped quote is of it.
+            (
+                "unread",
+                r#"{"dad": {"key" : "k\"0ld", "rpc": "https://n/x"}, "tabs": ["key", "a"], "zoom": "big"}"#,
+                r#"{"dad": {"key" : "", "rpc": "https://n/x"}, "tabs": ["key", "a"], "zoom": "big"}"#,
+            ),
+            // The key in an address, and in a file cut short.
+            ("unread2", r#"{"rpc":"https://n/dad_0123456","key":"dad_01"#, r#"{"rpc":"https://n/","key":""#),
+            ("unread13", "no key here", "no key here"),
+        ];
+        for (aside, text, _) in cases {
+            fs::write(dir.join(format!("{stem}.{aside}")), text).unwrap();
+        }
+        let others = [format!("{stem}.unread.txt"), format!("{stem}2.unread"), format!("{stem}.json")];
+        for other in &others {
+            fs::write(dir.join(other), r#"{"key":"dad_0123456"}"#).unwrap();
+        }
+        blank_beside(&path, &["key"], "dad_0123456").unwrap();
+        for (aside, _, blank) in cases {
+            assert_eq!(fs::read_to_string(dir.join(format!("{stem}.{aside}"))).unwrap(), blank, "{aside}");
+        }
+        for other in &others {
+            assert_eq!(fs::read_to_string(dir.join(other)).unwrap(), r#"{"key":"dad_0123456"}"#, "{other}");
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// Cheap enough for tests, at the floor unlock accepts.

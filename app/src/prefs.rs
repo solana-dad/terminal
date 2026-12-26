@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dad_desktop_engine::dad_vault::{device, read_private, write_private, Policy};
+use dad_desktop_engine::dad_vault::{blank_beside, device, read_private, write_private, Policy};
 use dad_desktop_engine::{settings_path, Config, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -217,6 +217,22 @@ impl Prefs {
         let _ = write_private(&self.path, &json);
     }
 
+    /// Another key or RPC, kept. The one it takes the place of, or that was
+    /// taken out, goes from the settings kept beside too (those that did not
+    /// read): the key, and the RPC's address, which may hold a token.
+    pub fn set_dad(&mut self, dad: Connection) {
+        let old = std::mem::replace(&mut self.dad, dad);
+        self.save();
+        for (names, old, new) in [
+            (&["key", "apiKey"][..], old.key, &self.dad.key),
+            (&["rpc"][..], old.rpc, &self.dad.rpc),
+        ] {
+            if let Some(gone) = old.filter(|old| Some(old) != new.as_ref()) {
+                let _ = blank_beside(&self.path, names, &gone);
+            }
+        }
+    }
+
     /// The wallet file to open: the one Settings named, else the platform's.
     pub fn vault_path(&self) -> PathBuf {
         self.vault.clone().unwrap_or_else(device::default_path)
@@ -344,6 +360,31 @@ mod tests {
         Prefs { path: path.clone(), dad, ..Prefs::default() }.save();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(Prefs::read(&std::fs::read(&path).unwrap()).dad.key.as_deref(), Some("k3y"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Red: a key taken out in Settings stayed in the settings that had not
+    /// read, kept beside.
+    #[test]
+    fn a_key_taken_out_is_in_no_file_kept_beside() {
+        let dir = std::env::temp_dir().join(format!("terminal-key-out-{}", std::process::id()));
+        let path = dir.join("desktop.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Another version's: the zoom does not read.
+        let kept = r#"{"dad":{"key":"dad_0123456","rpc":"https://node.example/t0k"},"zoom":"big","tabs":["monitor"]}"#;
+        std::fs::write(&path, kept).unwrap();
+        let mut p = Prefs { path: path.clone(), ..read_private::<Prefs>(&path) };
+        assert_eq!(p.dad, Connection::default(), "it did not read");
+        let beside = || std::fs::read_to_string(dir.join("desktop.unread")).unwrap();
+        let typed = Connection { key: Some("dad_0123456".into()), ..Connection::default() };
+        p.set_dad(typed);
+        assert_eq!(beside(), kept, "nothing was taken out");
+        p.set_dad(Connection::default());
+        assert_eq!(beside(), kept.replace("dad_0123456", ""), "the key alone");
+        p.set_dad(Connection { rpc: Some("https://other.example".into()), ..Connection::default() });
+        p.set_dad(Connection::default());
+        assert!(!beside().contains("t0k") && beside().contains("monitor"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("dad_0123456"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
