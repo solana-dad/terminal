@@ -694,7 +694,7 @@ impl Desk {
                         REVIEW_TTL.as_secs()
                     )
                 } else {
-                    "Orders sign and send at once. The caps still hold.".to_string()
+                    "Swaps sign and send at once, within the caps. Perp orders and sends still wait for your approval.".to_string()
                 },
                 ui::segmented(
                     "ask-review",

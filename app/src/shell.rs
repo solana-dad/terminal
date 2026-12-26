@@ -76,7 +76,7 @@ const PING_W: f32 = fps::WIDTH;
 /// Where the ping badge sits: at the right on a Mac, in the corner Windows
 /// gives its caption buttons; at the left elsewhere.
 const PING_AT_RIGHT: bool = cfg!(target_os = "macos");
-/// How long a toast stays.
+/// How long a toast stays; one of several lines, twice as long.
 const TOAST_FOR: Duration = Duration::from_secs(8);
 
 pub struct Toast {
@@ -131,7 +131,7 @@ pub struct Desk {
     /// What the key's plan sells, as learned so far.
     pub plan: PlanView,
     pub dev: View,
-    /// The review's "Don't ask again", ticked: kept on its approval.
+    /// A swap's "Don't ask again", ticked: kept on its approval.
     pub review_skip: bool,
     pub sidebar: SidebarState,
     pub monitor: Monitor,
@@ -518,11 +518,11 @@ impl Desk {
             self.new_tab.focus = true;
         }
         self.add_answered(cx);
-        // Reviews the trader chose not to see are approved as they come: the
-        // signer has already refused anything but a swap within its caps. A
-        // send is always shown.
+        // Swaps the trader chose not to review are approved as they come: the
+        // signer has already refused one past its caps. A send and a perp
+        // order are always shown.
         if !self.prefs.ask_review {
-            if let Some(r) = self.dev.review.as_ref().filter(|r| r.send.is_none()) {
+            if let Some(r) = self.dev.review.as_ref().filter(|r| !r.always_asks()) {
                 self.device.decide(r.id, true);
             }
         }
@@ -538,7 +538,7 @@ impl Desk {
             img.remove_asset(cx);
         }
         let toasts = self.toasts.len();
-        self.toasts.retain(|t| t.at.elapsed() < TOAST_FOR);
+        self.toasts.retain(|t| t.at.elapsed() < if t.text.len() > 80 { 2 * TOAST_FOR } else { TOAST_FOR });
         changed |= self.toasts.len() != toasts;
         // The tabs' caps, whatever the page.
         changed |= self.tabs.tick(&self.engine);
@@ -799,7 +799,8 @@ impl Desk {
                 h_flex()
                     .id(("toast", i))
                     .max_w(px(520.))
-                    .h(px(36.))
+                    .min_h(px(36.))
+                    .py(px(8.))
                     .pl(px(12.))
                     .pr(px(14.))
                     .gap(px(10.))
@@ -820,7 +821,7 @@ impl Desk {
                     .text_color(p.text)
                     .occlude()
                     .child(ui::dot(t.color))
-                    .child(div().min_w_0().truncate().child(t.text.clone()))
+                    .child(div().min_w_0().line_clamp(5).child(t.text.clone()))
                     .when_some(link, |d, url| {
                         let (muted, text, edge) = (p.muted, p.text, p.hairline(0.16));
                         d.cursor_pointer()
@@ -920,7 +921,7 @@ impl Render for Desk {
         self.count_deferred(window, cx);
         let p = cx.pal();
         let sidebar_w = self.sidebar_width();
-        let review = self.dev.review.clone().filter(|r| self.prefs.ask_review || r.send.is_some());
+        let review = self.dev.review.clone().filter(|r| self.prefs.ask_review || r.always_asks());
         let titlebar = self.part("titlebar", Desk::titlebar_part, cx);
         let body = self.page_view(window, cx);
         let wallet = self.wallet.clone().map(|a| self.wallet_dialog(&a, cx).into_any_element());

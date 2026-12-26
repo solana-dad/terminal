@@ -1917,12 +1917,14 @@ async fn perp(shared: Arc<Shared>, http: Http, legs: Vec<PerpLeg>) {
     } else {
         http.accounts(&positions).await.unwrap_or_default().into_iter().collect()
     };
-    // A cancel or a whole close moves no collateral of a size to check, and
-    // does not wait for a price.
-    let moves = |s: &Summary| s.perp.as_ref().is_some_and(|o| o.collateral_atoms > 0);
-    let sol_usd = match shared.sol_usd() {
-        None if read.iter().flatten().any(|(.., s)| moves(s)) => http.sol_usd().await.ok(),
-        known => known,
+    // SOL's price, live or asked for now: the one the pages keep can be hours
+    // old. What needs none does not wait for it.
+    let priced = legs.iter().zip(&read).any(|((_, ask, ..), r)| {
+        r.as_ref().is_ok_and(|(.., s)| s.perp.as_ref().is_some_and(|o| ask.needs_price(o)))
+    });
+    let sol_usd = match shared.tape.sol_usd() {
+        None if priced => http.sol_usd().await.ok(),
+        live => live,
     };
     // The orders that are the ones asked: their wallet, bytes, last block,
     // and watch.
@@ -1934,18 +1936,22 @@ async fn perp(shared: Arc<Shared>, http: Http, legs: Vec<PerpLeg>) {
                 Account::Absent { .. } => None,
             });
             let mark = b.quote.as_ref().map(|q| q.mark.price_usd);
-            ask.check(&read, Known { position, mark, sol_usd })?;
+            let known = Known { position, mark, sol_usd };
+            let checked = ask.check(&read, known);
             let order = read.perp.ok_or("buildPerp: the transaction is not a perp order")?;
-            Ok((wire, b, order))
+            checked.map_err(|why| ask.told(&order, why))?;
+            let closes = ask.closes(&order, known);
+            Ok((wire, b, order, closes))
         });
         match checked {
-            Ok((wire, b, order)) => {
+            Ok((wire, b, order, closes)) => {
                 let _ = placed.send(Some(Placed {
                     // The device's reading, not the answer's word: a cancel
                     // will name this order.
                     accounts: PerpAccounts { position: order.position, order: Some(order.order) },
                     quote: b.quote,
                     venue_form: b.venue_form,
+                    closes,
                 }));
                 let _ = tx.send(Progress::Review);
                 ready.push((wallet.to_string(), wire, b.last_valid_block_height, tx));

@@ -894,6 +894,17 @@ mod tests {
     }
 
     #[test]
+    fn a_perp_order_is_asked_for_every_time() {
+        let asks = |s| crate::Review { id: 1, swaps: vec![s], send: None, asked: std::time::Instant::now() }.always_asks();
+        for b in builds() {
+            let s = inspect(&b.wallet, &b.wire, &Policy::default()).unwrap();
+            // Without the order, what is left is a swap's.
+            let swap = crate::Summary { perp: None, ..s.clone() };
+            assert!(asks(s) && !asks(swap), "{}", b.name);
+        }
+    }
+
+    #[test]
     fn an_open_says_its_collateral_and_size() {
         let b = build("jupiter_open");
         let s = inspect(&b.wallet, &b.wire, &Policy::default()).unwrap();

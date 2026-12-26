@@ -57,7 +57,7 @@ pub use dad_token;
 pub use dad_vault;
 pub use dad_wire;
 pub use engine::{settings_path, Config, Endpoint, Engine, Link, MarketSync, Progress, Status, FREE_NO_TAPE};
-pub use perp::{PerpAsk, PerpOp, PerpSide, PerpWatch, Placed, Trigger};
+pub use perp::{Closes, PerpAsk, PerpOp, PerpSide, PerpWatch, Placed, Trigger};
 pub use plan::{Access, Lane, PlanView};
 pub use query::{Query, Snapshot, Tape};
 pub use route::{Ask, NoRoute, Route, Step};

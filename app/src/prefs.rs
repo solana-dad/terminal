@@ -98,8 +98,9 @@ pub struct Prefs {
     pub preset: usize,
     /// The perp panel's quick collaterals, in dollars.
     pub perp_quick: Vec<String>,
-    /// Whether an order waits in the device's review; off, it signs and
-    /// sends at once, still within the signer's policy.
+    /// Whether a swap waits in the device's review; off, it signs and sends at
+    /// once, still within the signer's policy. A send and a perp order always
+    /// wait.
     pub ask_review: bool,
     /// The signer's caps, set in Settings › Signing: the most a swap may bid
     /// in priority fee (lamports) and the most slippage it may allow (bps).

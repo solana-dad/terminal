@@ -157,9 +157,17 @@ pub struct Review {
     /// asked; empty for a send, else never.
     pub swaps: Vec<Summary>,
     /// A send or a burn ([`Device::sign_send`]): what leaves the wallet, and to
-    /// whom. The window asks the trader for it every time.
+    /// whom.
     pub send: Option<Outgoing>,
     pub asked: Instant,
+}
+
+impl Review {
+    /// The window asks the trader for a send and for a perp order every time:
+    /// "Don't ask again" is for swaps, which the policy's caps hold.
+    pub fn always_asks(&self) -> bool {
+        self.send.is_some() || self.swaps.iter().any(|s| s.perp.is_some())
+    }
 }
 
 /// What the window shows of the device. Never a key.
@@ -756,7 +764,7 @@ mod tests {
         let rx = d.sign_send(mine, wire.clone());
         let v = wait(&d, |v| v.review.is_some());
         let r = v.review.unwrap();
-        assert!(r.swaps.is_empty());
+        assert!(r.swaps.is_empty() && r.always_asks());
         let out = r.send.unwrap();
         assert_eq!((out.amount, out.to.as_deref()), (42, Some(to.to_string().as_str())));
         d.decide(r.id, true);

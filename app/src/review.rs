@@ -7,11 +7,12 @@
 //! approval for them all. A perp order is shown as its venue instruction
 //! says it: the market, the action, the collateral, the size, the trigger,
 //! the worst price, the keeper's fee, and the order a cancel takes back, with
-//! every digit. A send or a burn has a screen of its own (`transfer.rs`).
+//! every digit; "Don't ask again" is not offered for it. A send or a burn has
+//! a screen of its own (`transfer.rs`).
 
 use dad_desktop_engine::dad_vault::device::REVIEW_TTL;
-use dad_desktop_engine::dad_vault::{markets, PerpAction, PerpMarket, PerpOrder, PerpSide, Review, Summary};
-use dad_desktop_engine::{Address, USDC, USDT, WSOL};
+use dad_desktop_engine::dad_vault::{markets, PerpAction, PerpMarket, PerpOrder, PerpSide, PerpVenue, Review, Summary};
+use dad_desktop_engine::{Address, Closes, USDC, USDT, WSOL};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit::component::{h_flex, v_flex};
@@ -219,15 +220,26 @@ impl Desk {
                     .child(div().id("review-swaps").max_h(px(200.)).overflow_y_scroll().child(list)),
             );
         }
-        sheet = sheet
-            .child(
+        sheet = sheet.child(
+            div()
+                .pt(px(4.))
+                .text_size(px(11.5))
+                .text_color(p.faint)
+                .child("Read from the transactions by the vault, not from the quote."),
+        );
+        // What the bytes do not say: the position is the chain's.
+        if swaps.iter().filter_map(|s| s.perp.as_ref()).any(|o| self.perp_closes(o) == Some(Closes::WholeInstead)) {
+            sheet = sheet.child(
                 div()
                     .pt(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(p.faint)
-                    .child("Read from the transactions by the vault, not from the quote."),
-            )
-            .child(
+                    .text_size(px(12.))
+                    .text_color(p.warning)
+                    .child("Less than $1 would stay behind the rest, and GMTrade does not keep that: it closes the whole position."),
+            );
+        }
+        let always_asks = r.always_asks();
+        if !always_asks {
+            sheet = sheet.child(
                 h_flex()
                     .id("review-skip")
                     .gap(px(8.))
@@ -237,40 +249,49 @@ impl Desk {
                     .text_size(px(12.))
                     .text_color(p.muted)
                     .hover(move |s| s.text_color(text_hover))
-                    .tip("Orders sign and send at once, still within the caps. Settings › Signing asks again.")
+                    .tip("Swaps sign and send at once, still within the caps. Settings › Signing asks again.")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.review_skip = !this.review_skip;
                         cx.notify();
                     }))
                     .child(ui::check(self.review_skip, &p))
                     .child("Don't ask again"),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .pt(px(12.))
-                    .child(
-                        ui::button_sized("reject", "Reject", Tone::Outlined, ui::Size::Lg, &p, true)
-                            .flex_1()
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.review_skip = false;
-                                this.device.decide(id, false);
-                            })),
-                    )
-                    .child(
-                        ui::button_sized("approve", if n > 1 { format!("Approve {n}") } else { "Approve".into() }, Tone::Solid, ui::Size::Lg, &p, true)
-                            .flex_1()
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                // "Don't ask again" holds from this approval on.
-                                if std::mem::take(&mut this.review_skip) {
-                                    this.prefs.ask_review = false;
-                                    this.prefs.save();
-                                }
-                                this.device.decide(id, true);
-                            })),
-                    ),
             );
+        }
+        sheet = sheet.child(
+            h_flex()
+                .gap(px(8.))
+                .pt(px(12.))
+                .child(
+                    ui::button_sized("reject", "Reject", Tone::Outlined, ui::Size::Lg, &p, true)
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.review_skip = false;
+                            this.device.decide(id, false);
+                        })),
+                )
+                .child(
+                    ui::button_sized("approve", if n > 1 { format!("Approve {n}") } else { "Approve".into() }, Tone::Solid, ui::Size::Lg, &p, true)
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            // "Don't ask again" holds from this approval on. A
+                            // tick left by a swap's review is not this one's.
+                            if std::mem::take(&mut this.review_skip) && !always_asks {
+                                this.prefs.ask_review = false;
+                                this.prefs.save();
+                            }
+                            this.device.decide(id, true);
+                        })),
+                ),
+        );
         review_scrim(sheet, &p)
+    }
+
+    /// How much of its position the order `o` of the ticket closes, as the
+    /// engine found it on chain.
+    fn perp_closes(&self, o: &PerpOrder) -> Option<Closes> {
+        let placed = self.perp_trade.sending.iter().filter_map(|s| s.placed.as_ref());
+        placed.filter(|p| p.accounts.order.as_ref() == Some(&o.order)).find_map(|p| p.closes)
     }
 
     /// A perp order's rows: its venue instruction as the device read it, every
@@ -350,9 +371,13 @@ impl Desk {
             ));
         }
         let out_usd = sum(|o| o.collateral_usd_e6);
-        let out = if o.action.closes() { "What comes back of the collateral, with the part closed." } else { "Taken out of the position." };
+        let (most, out) = match (o.action.closes(), o.venue) {
+            (true, PerpVenue::Jupiter) => ("≤ ", "The most that comes back of the collateral, with the part closed: Jupiter takes the fees owed out of it."),
+            (true, PerpVenue::Gmtrade) => ("", "What comes back of the collateral, with the part closed."),
+            (false, _) => ("", "Taken out of the position."),
+        };
         if out_usd > 0 {
-            sheet = sheet.child(row("Collateral out", usd(out_usd), out.into(), false));
+            sheet = sheet.child(row("Collateral out", format!("{most}{}", usd(out_usd)), out.into(), false));
         } else if !o.action.takes_collateral() && o.collateral_atoms > 0 {
             sheet = sheet.child(row(
                 "Collateral out",
@@ -360,6 +385,8 @@ impl Desk {
                 out.into(),
                 false,
             ));
+        } else if orders().any(|o| self.perp_closes(o) == Some(Closes::Part)) {
+            sheet = sheet.child(row("Collateral out", "Nothing".into(), "What is left of the collateral stays behind the rest.".into(), false));
         }
         let price = |e12: u128| fmt::exact(e12, 12);
         if orders().any(|o| o.trigger_price_e12.is_some()) {

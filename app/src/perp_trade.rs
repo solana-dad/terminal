@@ -384,7 +384,8 @@ impl Desk {
         match (landed.as_slice(), failed.as_slice()) {
             ([(sig, ..)], []) => self.toast(words, p.success, Some(tx(sig))),
             (_, []) => self.toast(format!("{} orders: {}", landed.len(), words.to_lowercase()), p.success, None),
-            ([], [(sig, why)]) => self.toast(fmt::first_line(why), p.danger, sig.as_deref().map(tx)),
+            // In full: a refusal says what is not as asked, and what to do.
+            ([], [(sig, why)]) => self.toast(why.lines().next().unwrap_or_default().to_string(), p.danger, sig.as_deref().map(tx)),
             ([], [(_, why), ..]) => self.toast(format!("{} orders failed: {}", failed.len(), fmt::first_line(why)), p.danger, None),
             (_, [(sig, why), ..]) => self.toast(
                 format!("{} placed, {} failed: {}", landed.len(), failed.len(), fmt::first_line(why)),
@@ -888,7 +889,7 @@ impl Desk {
                 div()
                     .text_size(px(11.5))
                     .text_color(p.faint)
-                    .child("25% and 50% close part of the size, and pay out its profit and its share of the collateral, less its loss."),
+                    .child("25% and 50% close part of the size, and pay out its profit and its share of the collateral, less its loss and the fees."),
             );
         }
         let id_tp = market.to_string();
