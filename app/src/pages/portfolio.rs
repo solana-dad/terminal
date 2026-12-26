@@ -394,7 +394,7 @@ impl Desk {
                                                             }),
                                                     ),
                                             )
-                                            .child(div().truncate().text_color(p.faint).invisible().group_hover(group.clone(), |s| s.visible()).child(added)),
+                                            .child(div().truncate().text_color(p.faint).invisible().group_hover(group, |s| s.visible()).child(added)),
                                     ),
                             ),
                     )

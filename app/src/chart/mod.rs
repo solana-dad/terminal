@@ -489,7 +489,7 @@ impl ChartView {
                 }
             });
             self._subs.push(sub);
-            self.settings_inputs.push((field.id.clone(), input));
+            self.settings_inputs.push((field.id, input));
         }
         self.menu = Some(Menu::StudySettings(id));
         cx.notify();

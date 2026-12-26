@@ -593,7 +593,7 @@ impl Desk {
             let has_tx = !a.signature.is_empty();
             let hover = p.hover;
             let sub = format!("{} · {}", self.tracked_name(&a.wallet), ago_words(a.time));
-            let says = self.tracker_says(a, title.clone());
+            let says = self.tracker_says(a, title);
             // The verb in the action's color, the rest in the text's.
             let (verb, rest) = says.split_once(' ').map_or((says.clone(), String::new()), |(v, r)| (v.to_string(), r.to_string()));
             card = card.child(

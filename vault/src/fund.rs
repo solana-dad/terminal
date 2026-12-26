@@ -359,7 +359,7 @@ mod tests {
             let mut longer = ix.clone();
             longer.data.push(0);
             assert!(read_one(&longer).unwrap().is_none(), "{venue}: a byte more");
-            let mut other = ix.clone();
+            let mut other = ix;
             other.data[0] ^= 1;
             assert!(read_one(&other).unwrap().is_none(), "{venue}: another instruction");
         }
