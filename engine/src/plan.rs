@@ -1,8 +1,7 @@
 //! **What the key's plan sells**, as the server's own answers say it.
 //!
-//! The portal session declares the rates it publishes to the entitlement
-//! feed. The data plane's answers still tell us whether the key works now,
-//! and observe waits/refusals and any caps not supplied by the session:
+//! Nothing is known of a plan before it is asked: whether the key works,
+//! what it sells and its caps are read off the answers.
 //!
 //! - a key refused as a whole (`401`, `-32055`, `-32056`, `-32063`) or an
 //!   axis refused as not sold (`-32053`, `-32057` … `-32060`) is **closed**:
@@ -25,7 +24,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::Notify;
 // The runtime's clock: the waits are slept on it.
 use tokio::time::Instant;
 
@@ -150,32 +148,7 @@ impl Access {
     }
 }
 
-/// The fields the portal publishes to the data plane and returns in the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-pub(crate) struct RpcLimits {
-    read_rps: u32,
-    heavy_rps: u32,
-    archive_rps: u32,
-    das_rps: u32,
-    dad_rps: u32,
-    send_rps: u32,
-    ws_connections: usize,
-}
-
-impl RpcLimits {
-    fn rate(self, lane: Lane) -> u32 {
-        match lane {
-            Lane::Read => self.read_rps,
-            Lane::Heavy => self.heavy_rps,
-            Lane::Archive => self.archive_rps,
-            Lane::Das => self.das_rps,
-            Lane::Dad => self.dad_rps,
-            Lane::Send => self.send_rps,
-        }
-    }
-}
-
-/// A lane, as advertised by the session and observed in its RPC answers.
+/// A lane, as its RPC answers showed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneState {
     /// If known, whether the lane is sold.
@@ -188,7 +161,6 @@ pub struct LaneState {
     /// said, which is at most the plan's (a wait counts what is already
     /// back). One over it is the lane's rate, as far as known.
     pub pace: Option<Duration>,
-    pub declared_rps: Option<u32>,
     at: Option<Instant>,
     pace_at: Option<Instant>,
 }
@@ -198,11 +170,9 @@ impl LaneState {
         self.sold == Some(false)
     }
 
-    /// Calls per second, from the session or estimated from waits.
+    /// Calls per second, estimated from waits.
     pub fn rate(&self) -> Option<f64> {
-        self.declared_rps.map(f64::from).or_else(|| {
-            self.pace.filter(|p| !p.is_zero()).map(|p| 1.0 / p.as_secs_f64())
-        })
+        self.pace.filter(|p| !p.is_zero()).map(|p| 1.0 / p.as_secs_f64())
     }
 }
 
@@ -273,7 +243,6 @@ pub(crate) enum Refusal {
 #[derive(Default)]
 struct Learned {
     view: PlanView,
-    declared: Option<RpcLimits>,
     access_at: Option<Instant>,
     /// Methods whose lane a refusal named.
     methods: HashMap<String, Lane>,
@@ -326,8 +295,6 @@ pub struct Plan {
     /// How many keys it learned before this one: an answer to a call asked
     /// under another epoch is not this key's.
     epoch: AtomicU64,
-    /// The server answered `401` for the key.
-    key_refused: Notify,
 }
 
 /// A call in flight; counted until dropped.
@@ -343,35 +310,13 @@ impl Plan {
     pub fn view(&self) -> PlanView {
         let mut l = self.learned.lock().unwrap();
         l.lift(Instant::now());
-        let mut view = l.view.clone();
-        if let Some(limits) = l.declared {
-            for lane in Lane::ALL {
-                let rate = limits.rate(lane);
-                let state = view.lanes.entry(lane).or_default();
-                state.sold.get_or_insert(rate > 0);
-                state.declared_rps = Some(rate);
-            }
-            view.tape.connections.get_or_insert(limits.ws_connections);
-        }
-        view
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn set_limits(&self, limits: Option<RpcLimits>) {
-        self.learned.lock().unwrap().declared = limits;
+        l.view.clone()
     }
 
     /// Another key: everything learned was the old one's.
     pub fn reset(&self) {
         *self.learned.lock().unwrap() = Learned::default();
         self.epoch.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Until the server answers `401` for the key (one told before the call
-    /// counts).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) async fn key_refused(&self) {
-        self.key_refused.notified().await
     }
 
     /// The key's epoch: read before a call's URL, compared after its answer.
@@ -456,9 +401,6 @@ impl Plan {
         if let Some(a) = access {
             l.view.access = a;
             l.access_at = Some(now);
-            if a == Access::NoKey {
-                self.key_refused.notify_one();
-            }
             return Refusal::Closed;
         }
         if let Some(lane) = Lane::not_sold(code) {
@@ -524,7 +466,6 @@ impl Plan {
             Some(401) => {
                 l.view.access = Access::NoKey;
                 l.access_at = Some(now);
-                self.key_refused.notify_one();
                 return true;
             }
             Some(403) => {
@@ -587,26 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn session_rates_are_visible_before_any_rpc_call() {
-        let plan = Plan::default();
-        let limits = serde_json::from_value(serde_json::json!({
-            "read_rps": 50, "heavy_rps": 5, "archive_rps": 0,
-            "das_rps": 0, "dad_rps": 50, "send_rps": 10, "ws_connections": 2
-        })).unwrap();
-        plan.set_limits(Some(limits));
-        let view = plan.view();
-        assert_eq!(view.lane(Lane::Send).sold, Some(true));
-        assert_eq!(view.lane(Lane::Send).rate(), Some(10.0));
-        assert_eq!(view.lane(Lane::Das).sold, Some(false));
-        assert_eq!(view.tape.connections, Some(2));
-        assert_eq!(view.access, Access::Unknown);
-        plan.refused("sendTransaction", 200, &err(-32059, "not sold"), None);
-        assert!(plan.view().lane(Lane::Send).closed());
-        plan.reset();
-        assert_eq!(plan.view().lane(Lane::Send).rate(), None);
-    }
-
-    #[test]
     fn the_lanes_rate_is_read_off_its_waits() {
         let plan = Plan::default();
         let wait = |ms: u64| err(-32052, &format!("dad rate limit reached for this key: retry in {ms} ms"));
@@ -653,16 +574,11 @@ mod tests {
         assert_eq!(plan.view().access, Access::NoKey);
     }
 
-    #[tokio::test]
-    async fn a_key_not_known_tells_the_account() {
+    #[test]
+    fn a_socket_refused_for_its_key_says_so() {
         let plan = Plan::default();
-        plan.refused("getBoard", 429, &err(-32063, "monthly quota exhausted"), None);
-        let asked = tokio::time::timeout(Duration::from_millis(20), plan.key_refused()).await;
-        assert!(asked.is_err(), "only a 401 does");
-        plan.refused("getBoard", 401, &Value::Null, None);
-        tokio::time::timeout(Duration::from_secs(1), plan.key_refused()).await.unwrap();
         assert!(plan.socket_refused(Some(401), ""));
-        tokio::time::timeout(Duration::from_secs(1), plan.key_refused()).await.unwrap();
+        assert_eq!(plan.view().access, Access::NoKey);
     }
 
     #[test]

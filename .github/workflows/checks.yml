@@ -1,0 +1,39 @@
+name: Checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request takes the place of the checks of the last.
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  checks:
+    name: Tests, lints, clean-up
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # What the README asks a Linux machine for.
+      - name: System packages for the window
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy build-essential pkg-config libfontconfig-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libwayland-dev libvulkan1
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Lints
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clean-up
+        if: success() || failure()
+        run: python3 checks/cleanup.py

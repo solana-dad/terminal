@@ -24,9 +24,11 @@
 //! service worker writes to `chrome.storage.local` after every change). The
 //! format and the rules are the same bytes on both.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -637,12 +639,82 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
     }
+    // Last, so that a write that fails leaves the file where it is.
+    let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if unread.contains(path) {
+        keep_beside(path)?;
+        unread.remove(path);
+    }
     fs::rename(&tmp, path)
+}
+
+/// The files that were there and did not read: [`write_private`] moves each
+/// beside it before it writes in its place.
+static UNREAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// **What `path` holds**, a file [`write_private`] keeps, or the defaults.
+/// One that is there and does not read (another version's, a disk that
+/// failed for a moment) stays where it is, and the first write in its place
+/// moves it to `<name>.unread` first: a setting that did not read is not a
+/// setting lost, and one that reads at the next start is read.
+pub fn read_private<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let read = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(_) => None,
+    };
+    read.unwrap_or_else(|| {
+        UNREAD.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf());
+        T::default()
+    })
+}
+
+/// The file at `path` moved to `<name>.unread`, or to the first of
+/// `<name>.unread2`, `<name>.unread3`… that names none.
+fn keep_beside(path: &Path) -> std::io::Result<()> {
+    let aside = (1..)
+        .map(|n| path.with_extension(if n == 1 { "unread".into() } else { format!("unread{n}") }))
+        .find(|aside| !aside.exists())
+        .expect("a name of no file");
+    match fs::rename(path, aside) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Red (the defaults, and the next save over the file): one field of
+    /// another version, and everything kept was gone. A second one does not
+    /// take the first one's place, and one not written over is where it was.
+    #[test]
+    fn a_file_that_does_not_read_is_kept_beside() {
+        let path = temp_path("unread");
+        let none = Vec::<u8>::new();
+        assert_eq!(read_private::<Vec<u8>>(&path), none);
+        write_private(&path, b"[1,2]").unwrap();
+        assert_eq!(read_private::<Vec<u8>>(&path), [1, 2]);
+        write_private(&path, b"[3]").unwrap();
+        assert!(!path.with_extension("unread").exists(), "it read");
+        for (file, aside) in [("{\"key\":\"k\"}", "unread"), ("not json", "unread2")] {
+            write_private(&path, file.as_bytes()).unwrap();
+            assert_eq!(read_private::<Vec<u8>>(&path), none);
+            assert_eq!(fs::read(&path).unwrap(), file.as_bytes(), "till a write");
+            write_private(&path, b"[]").unwrap();
+            assert_eq!(fs::read(path.with_extension(aside)).unwrap(), file.as_bytes());
+            assert_eq!(fs::read(&path).unwrap(), b"[]");
+        }
+        assert_eq!(fs::read(path.with_extension("unread")).unwrap(), b"{\"key\":\"k\"}");
+        // A write that fails (a folder where it writes first) moves nothing.
+        write_private(&path, b"not json").unwrap();
+        assert_eq!(read_private::<Vec<u8>>(&path), none);
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(write_private(&path, b"[]").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
 
     /// Cheap enough for tests, at the floor unlock accepts.
     const TEST_KDF: Kdf = Kdf::FLOOR;
