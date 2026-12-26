@@ -33,6 +33,11 @@ pub(crate) fn gmtrade(account: &[u8; 32]) -> Option<Market> {
     })
 }
 
+/// The decimals of the index token of the GMTrade market listed under `token`.
+pub fn index_decimals(token: &str) -> Option<u8> {
+    GMTRADE.iter().find(|m| m.1 == token).map(|m| m.2)
+}
+
 /// The name and the decimals of `mint`, when a perp market takes it as
 /// collateral.
 pub fn collateral(mint: &str) -> Option<(&'static str, u8)> {
@@ -185,5 +190,6 @@ mod tests {
         let m = gmtrade(&account).unwrap();
         assert_eq!((m.name, m.token, m.decimals), ("SOL-PERP · WSOL-USDC", "BwN2FWixP5JyKjJNyD1YcRKN1XhgvFtnzrPrkfyb4DkW", 9));
         assert!(gmtrade(&[7; 32]).is_none());
+        assert_eq!((index_decimals(m.token), index_decimals("SOL-PERP")), (Some(9), None));
     }
 }

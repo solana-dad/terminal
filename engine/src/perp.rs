@@ -4,7 +4,8 @@
 //! as it does a swap; the engine sends them and follows each to its landing.
 //! Before the device is asked, its reading is held to the ask
 //! ([`PerpAsk::check`]): an order on another market, side, position or order,
-//! of another size or at another price, is told and never shown for approval.
+//! of another size or at another price, that pays with another coin, or puts in
+//! or gives back another collateral, is told and never shown for approval.
 //!
 //! What lands is an order, not a fill: a Jupiter request or a GMTrade order
 //! that a keeper executes after it lands, at the venue's oracle, within the
@@ -15,11 +16,12 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use dad_vault::perp::{GMTRADE_STORE, JUPITER_PERPS};
-use dad_vault::{PerpAction, PerpOrder, PerpVenue};
+use dad_vault::{markets, PerpAction, PerpOrder, PerpVenue, Summary};
 use dad_venue::Address;
 use tokio::sync::watch;
 
 use crate::engine::Progress;
+use crate::WSOL;
 
 /// `buildPerp`'s `op`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,9 @@ pub struct PerpAsk {
     pub trigger_price: Option<f64>,
     pub trigger: Option<Trigger>,
     pub close_bps: Option<u32>,
+    /// Of a part closed, its share of the collateral too, less its loss.
+    /// Without it that part pays its profit alone.
+    pub return_collateral: bool,
     pub amount_usd: Option<f64>,
     /// The resting order of a cancel or an update.
     pub order: Option<String>,
@@ -120,6 +125,7 @@ impl PerpAsk {
             trigger_price: None,
             trigger: None,
             close_bps: None,
+            return_collateral: false,
             amount_usd: None,
             order: None,
             position: None,
@@ -163,6 +169,9 @@ impl PerpAsk {
         if let Some(b) = self.close_bps {
             p.insert("closeBps".into(), json!(b.min(10_000)));
         }
+        if self.return_collateral {
+            p.insert("returnCollateral".into(), json!(true));
+        }
         if let Some(o) = &self.order {
             p.insert("order".into(), json!(o));
         }
@@ -179,23 +188,49 @@ impl PerpAsk {
 /// What is known of an order besides its bytes and its ask.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Known {
-    /// The size of the position it closes, USD with six decimals, as the
-    /// position's account holds it.
-    pub position_e6: Option<u64>,
+    /// The position it closes or takes collateral from, as its account holds
+    /// it.
+    pub position: Option<Held>,
     /// The mark an open says it was sized on.
     pub mark: Option<f64>,
+    /// SOL in USD.
+    pub sol_usd: Option<f64>,
+}
+
+/// A position, as its account holds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Held {
+    /// USD with six decimals.
+    pub size_e6: u64,
+    /// The price it was opened at, of all its opens.
+    pub entry: f64,
+    /// USD with six decimals on Jupiter, atoms of `mint` on GMTrade.
+    pub collateral: u64,
+    /// GMTrade's collateral.
+    pub mint: Option<Address>,
+}
+
+impl Held {
+    /// What closing `bps` of it gives back of the collateral, at least and at
+    /// most: that part of it, less the part's own loss at a price between
+    /// `at`'s two, taken from a collateral of `decimals` whose coin is worth
+    /// between `coin`'s two.
+    fn share_back(&self, long: bool, bps: u32, at: (f64, f64), coin: (f64, f64), decimals: u8) -> (f64, f64) {
+        let size = self.size_e6 as f64 / 1e6;
+        // The size is cut at a millionth of a dollar.
+        let lost = |at: f64, cut: f64| (size * if long { self.entry - at } else { at - self.entry } / self.entry + cut).max(0.);
+        let back = |lost: f64, coin: f64| (self.collateral as f64 - lost / coin * 10f64.powi(decimals.into())).max(0.) * f64::from(bps) / 1e4;
+        let (worst, best) = if long { at } else { (at.1, at.0) };
+        (back(lost(worst, 1e-6), coin.0), back(lost(best, -1e-6), coin.1))
+    }
 }
 
 impl PerpAsk {
-    /// Whether `o`, the order the device read in the bytes, is this one: `Err`
-    /// says what is not. What the bytes do not say is not held to anything: a
-    /// GMTrade cancel names its order alone, and a deposit's or a withdrawal's
-    /// atoms are the review's to show.
-    pub fn check(&self, o: &PerpOrder, known: Known) -> Result<(), String> {
-        let not = |what: &str, read: &str, asked: &str| {
-            Err(format!("Not signed: the order built is not the one asked for. Its {what} is {read}, not {asked}"))
-        };
-        let refuse = |why: &str| Err(format!("Not signed: the order built {why}"));
+    /// Whether the order the device read in the bytes is this one: `Err` says
+    /// what is not. What the bytes do not say is not held to anything: a
+    /// GMTrade cancel names its order alone.
+    pub fn check(&self, read: &Summary, known: Known) -> Result<(), String> {
+        let Some(o) = &read.perp else { return refuse("is not a perp order") };
         let long = self.side == PerpSide::Long;
 
         let trigger = self.trigger.filter(|_| self.op == PerpOp::Tpsl);
@@ -218,10 +253,15 @@ impl PerpAsk {
         if let Some(asked) = self.position.as_ref().filter(|p| o.position.as_ref() != Some(p)) {
             return not("position", o.position.as_deref().unwrap_or("not named"), asked);
         }
+        let mint = o.mint.as_deref();
+        if let Some(held) = known.position.and_then(|p| p.mint).map(|m| m.to_string()).filter(|m| mint != Some(m)) {
+            return not("collateral", coin_name(mint), coin_name(Some(&held)));
+        }
 
         // The size: what an opening's collateral and leverage make, or the
         // part of the position a close takes, as the chain holds it.
-        let size = |e6: u64| format!("${}", usd(e6 as f64 / 1e6));
+        let bps = self.close_bps.unwrap_or(10_000).min(10_000);
+        let size = |e6: u64| dollars(e6 as f64 / 1e6);
         match self.op {
             PerpOp::Open | PerpOp::Limit => {
                 let (Some(collateral), Some(leverage)) = (self.collateral_usd, self.leverage) else {
@@ -234,21 +274,17 @@ impl PerpAsk {
                 }
             }
             PerpOp::Close | PerpOp::Tpsl => {
-                let bps = self.close_bps.unwrap_or(10_000).min(10_000);
                 if o.entire && bps < 10_000 {
                     return not("size", "the whole position", &format!("{}% of it", decimal(f64::from(bps) / 100., 2)));
                 }
                 if !o.entire {
-                    let Some(held) = known.position_e6 else {
+                    let Some(held) = known.position else {
                         return refuse("closes a size that could not be checked: its position was not read. Try again");
                     };
-                    let want = (u128::from(held) * u128::from(bps) / 10_000) as u64;
+                    let want = (u128::from(held.size_e6) * u128::from(bps) / 10_000) as u64;
                     if o.size_usd_e6.abs_diff(want) > 1 {
                         return not("size", &size(o.size_usd_e6), &size(want));
                     }
-                }
-                if bps < 10_000 && (o.collateral_atoms > 0 || o.collateral_usd_e6 > 0) {
-                    return refuse("takes collateral out with a part of the position");
                 }
             }
             PerpOp::Update if o.size_usd_e6 > 0 => return refuse("changes the size of the one it moves"),
@@ -301,7 +337,126 @@ impl PerpAsk {
                 return not("price limit", &limited(), &format!("near {}", shown(Some(at))));
             }
         }
+
+        // The collateral. Of a part closed, its share less its loss at the
+        // price the order was sized on: the one it waits for, or the mark its
+        // limit is the slippage away from. More would bring the rest nearer
+        // its liquidation, less would keep back what was asked for.
+        let jupiter = o.venue == PerpVenue::Jupiter;
+        if o.action.closes() {
+            let out = if jupiter { o.collateral_usd_e6 } else { o.collateral_atoms };
+            if !self.return_collateral || bps == 10_000 {
+                return if out > 0 { refuse("takes collateral out, which nobody asked for") } else { Ok(()) };
+            }
+            let decimals = mint.and_then(markets::collateral).filter(|_| !jupiter).map_or(6, |(_, d)| d);
+            let at = match (asked, limit) {
+                // To what is left of a price for one atom.
+                (Some(p), _) => (p * (1. - 1e-9), p * (1. + 1e-9)),
+                (None, Some(l)) => {
+                    let away = if long { 1. - slippage } else { 1. + slippage };
+                    // The last digit the venue's own price has.
+                    let digit = if jupiter { 1e-6 } else { 2e-11 };
+                    ((l - digit) / away, (l + digit) / away)
+                }
+                (None, None) => return refuse("has no price limit"),
+            };
+            let coin = match o.market.as_ref().zip(mint) {
+                _ if jupiter => (1., 1.),
+                Some((m, mint)) if is_asset(&m.name, mint) => at,
+                // Its price for the server is its oracle's, not the one here.
+                _ => match self.coin_usd(o, mint, known.sol_usd) {
+                    Some(p) => (p * 0.97, p * 1.03),
+                    None => return unpriced(mint),
+                },
+            };
+            let Some(held) = known.position else { return refuse("closes a position that was not read. Try again") };
+            let (least, most) = held.share_back(long, bps, at, coin, decimals);
+            // The atom or two the server's whole numbers drop.
+            let give = 2. + most * 1e-9;
+            let said = |v: f64| if jupiter { dollars(v.max(0.) / 1e6) } else { coins(mint, v.max(0.)) };
+            if (out as f64) < least - give || out as f64 > most + give {
+                return not("collateral out", &said(out as f64), &format!("{}, that part's share less its loss", said(most)));
+            }
+            return Ok(());
+        }
+
+        // What goes in, what pays for it and what is taken out, at the price
+        // the app has: within a factor of two, which no slippage or late price
+        // makes and a coin or a digit taken for another does.
+        let worth = |what: &str, mint: Option<&str>, atoms: u64, usd: Option<f64>| {
+            let Some(price) = self.coin_usd(o, mint, known.sol_usd) else { return unpriced(mint) };
+            let decimals = mint.and_then(markets::collateral).map_or(0, |(_, d)| d);
+            let (is, asked) = (atoms as f64 / 10f64.powi(decimals.into()) * price, usd.unwrap_or(0.));
+            if is < asked / 2. || is > asked * 2. || atoms == 0 {
+                return not(what, &format!("{}, about {}", coins(mint, atoms as f64), dollars(is)), &dollars(asked));
+            }
+            Ok(())
+        };
+        if o.action.takes_collateral() {
+            let asked = if self.op == PerpOp::Deposit { self.amount_usd } else { self.collateral_usd };
+            worth("collateral", mint, o.collateral_atoms, asked)?;
+            let sol = WSOL.to_string();
+            let pays = match self.funding_mint.as_deref() {
+                None => mint,
+                Some("SOL") => Some(sol.as_str()),
+                other => other,
+            };
+            let paid = read.spend_mint.as_deref();
+            if paid != pays {
+                return not("payment", &format!("in {}", coin_name(paid)), coin_name(pays));
+            }
+            worth("payment", paid, read.spend_max, asked)?;
+        }
+        if self.op == PerpOp::Withdraw && !jupiter {
+            if known.position.is_none() {
+                return refuse("takes collateral out of a position that was not read. Try again");
+            }
+            worth("collateral out", mint, o.collateral_atoms, self.amount_usd)?;
+        }
         Ok(())
+    }
+
+    /// The dollars of a coin of `mint`, as the app has them: the market's own
+    /// asset at the price on screen, SOL at its price, a stable at one.
+    fn coin_usd(&self, o: &PerpOrder, mint: Option<&str>, sol_usd: Option<f64>) -> Option<f64> {
+        let mint = mint?;
+        let seen = self.seen_price.filter(|_| o.market.as_ref().is_some_and(|m| is_asset(&m.name, mint)));
+        let price = match markets::collateral(mint)?.0 {
+            "USDC" | "USDT" => Some(1.),
+            "SOL" => sol_usd.or(seen),
+            _ => seen,
+        };
+        price.filter(|p| p.is_finite() && *p > 0.)
+    }
+}
+
+fn not(what: &str, read: &str, asked: &str) -> Result<(), String> {
+    Err(format!("Not signed: the order built is not the one asked for. Its {what} is {read}, not {asked}"))
+}
+
+fn refuse(why: &str) -> Result<(), String> {
+    Err(format!("Not signed: the order built {why}"))
+}
+
+fn unpriced(mint: Option<&str>) -> Result<(), String> {
+    refuse(&format!("moves {}, whose price is not known here: its amount could not be checked. Try again", coin_name(mint)))
+}
+
+/// Whether `mint` is the asset of the market of this `name`, itself or wrapped.
+fn is_asset(name: &str, mint: &str) -> bool {
+    let asset = name.split("-PERP").next();
+    markets::collateral(mint).is_some_and(|(coin, _)| Some(coin) == asset || coin.strip_prefix('w') == asset)
+}
+
+fn coin_name(mint: Option<&str>) -> &str {
+    mint.map_or("nothing", |m| markets::collateral(m).map_or(m, |(name, _)| name))
+}
+
+/// `atoms` of `mint`, in coins, by name.
+fn coins(mint: Option<&str>, atoms: f64) -> String {
+    match mint.and_then(markets::collateral) {
+        Some((name, decimals)) => format!("{} {name}", decimal(atoms / 10f64.powi(decimals.into()), decimals.into())),
+        None => format!("{atoms} atoms of {}", coin_name(mint)),
     }
 }
 
@@ -338,9 +493,9 @@ fn words(op: PerpOp, trigger: Option<Trigger>) -> &'static str {
     }
 }
 
-/// The size of the position `account` holds for `wallet`, USD with six
-/// decimals: Jupiter's `Position.sizeUsd`, GMTrade's `size_in_usd`.
-pub(crate) fn position_e6(wallet: &Address, account: &dad_venue::Account) -> Option<u64> {
+/// The position `account` holds for `wallet`: Jupiter's `Position`, or
+/// GMTrade's, whose entry is its size in dollars over its size in tokens.
+pub(crate) fn held(wallet: &Address, account: &dad_venue::Account) -> Option<Held> {
     /// Anchor's `sha256("account:Position")[..8]`: both programs' name.
     const POSITION: [u8; 8] = [0xaa, 0xbc, 0x8f, 0xe4, 0x7a, 0x40, 0xf7, 0xd0];
     let d = &account.data;
@@ -348,10 +503,21 @@ pub(crate) fn position_e6(wallet: &Address, account: &dad_venue::Account) -> Opt
     if !d.starts_with(&POSITION) {
         return None;
     }
+    let u64_at = |at: usize| Some(u64::from_le_bytes(d.get(at..at + 8)?.try_into().ok()?));
+    let u128_at = |at: usize| Some(u128::from_le_bytes(d.get(at..at + 16)?.try_into().ok()?));
+    let key_at = |at: usize| Address::try_from(d.get(at..at + 32)?).ok();
     if account.owner == JUPITER_PERPS && owner(8) {
-        Some(u64::from_le_bytes(d.get(161..169)?.try_into().ok()?))
+        Some(Held { size_e6: u64_at(161)?, entry: u64_at(153)? as f64 / 1e6, collateral: u64_at(169)?, mint: None })
     } else if account.owner == GMTRADE_STORE && owner(56) {
-        u64::try_from(u128::from_le_bytes(d.get(216..232)?.try_into().ok()?) / 100_000_000_000_000).ok()
+        let decimals = markets::index_decimals(&key_at(88)?.to_string())?;
+        let tokens = u128_at(184)? as f64 / 10f64.powi(decimals.into());
+        let size_e6 = u64::try_from(u128_at(216)? / 100_000_000_000_000).ok()?;
+        Some(Held {
+            size_e6,
+            entry: size_e6 as f64 / 1e6 / tokens,
+            collateral: u64::try_from(u128_at(200)?).ok()?,
+            mint: key_at(120),
+        })
     } else {
         None
     }
@@ -365,6 +531,11 @@ fn decimal(v: f64, places: usize) -> String {
     } else {
         s
     }
+}
+
+/// Dollars, as a refusal says them.
+fn dollars(v: f64) -> String {
+    format!("${}", usd(v))
 }
 
 /// Dollars as `buildPerp` reads them: up to six decimals.
@@ -466,16 +637,19 @@ mod tests {
         assert_eq!(p["prioritizationFeeLamports"], 20_000);
         assert_eq!(p["fundingMint"], "SOL");
         assert!(p.get("triggerPrice").is_none() && p.get("closeBps").is_none() && p.get("position").is_none());
+        assert!(p.get("returnCollateral").is_none());
 
         let mut t = PerpAsk::new("M", PerpOp::Tpsl, PerpSide::Short, 50);
         t.trigger = Some(Trigger::StopLoss);
         t.trigger_price = Some(123.456789123);
         t.close_bps = Some(20_000);
+        t.return_collateral = true;
         t.position = Some("9kLu".into());
         let p = t.params(&Address::default(), 0);
         assert_eq!((p["trigger"].as_str(), p["triggerPrice"].as_str()), (Some("sl"), Some("123.456789")));
         assert_eq!(p["closeBps"], 10_000);
         assert_eq!(p["position"], "9kLu");
+        assert_eq!(p["returnCollateral"], true);
         assert!(p.get("prioritizationFeeLamports").is_none());
 
         // Under a millionth: no price it takes.
@@ -520,18 +694,32 @@ mod tests {
     const JUP_BTC: &str = "5Pv3gM9JrFFH883SWAhvJC9RPYmo8UNxuFtv5bMMALkm";
     const GM_SOL: &str = "BwN2FWixP5JyKjJNyD1YcRKN1XhgvFtnzrPrkfyb4DkW";
     const GM_LINK: &str = "3pHXv5NsrxwkDdus2e1rTHoaNK9zUUnGwcwg1oeeCGzd";
-    /// The size of the LINK position the fixtures close.
-    const HELD: Known = Known { position_e6: Some(3_282_316_821), mark: None };
+    const GM_XRP: &str = "FVUbre5BEnWKAN5ZxQ6MUgezS1X2ZUecq4HZDDsa1Q6i";
+    const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const WBTC: &str = "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh";
 
-    /// A build of the vault's fixtures: its order, as the vault reads it, and
-    /// what its answer says it was sized on.
-    fn fixture(name: &str) -> (PerpOrder, Known) {
+    /// A build of the vault's fixtures, as the vault reads it, and what was
+    /// known of it: the position it is on, and what it was sized on.
+    fn fixture(name: &str) -> (Summary, Known) {
         let all: Vec<Value> = serde_json::from_str(include_str!("../../vault/tests/fixtures/perp_builds.json")).unwrap();
         let b = all.iter().find(|b| b["name"] == name).unwrap();
         let wallet = dad_vault::keys::decode_address(b["wallet"].as_str().unwrap()).unwrap();
         let wire = base64::engine::general_purpose::STANDARD.decode(b["transaction"].as_str().unwrap()).unwrap();
-        let order = dad_vault::sign::inspect(&wallet, &wire, &dad_vault::Policy::default()).unwrap().perp.unwrap();
-        (order, Known { mark: b["quote"]["mark"]["priceUsd"].as_f64(), ..HELD })
+        let read = dad_vault::sign::inspect(&wallet, &wire, &dad_vault::Policy::default()).unwrap();
+        let mint = read.perp.as_ref().and_then(|o| o.mint.as_ref()).filter(|_| name.starts_with("gmtrade")).map(|m| m.parse().unwrap());
+        let position = match name {
+            // Both had lost.
+            "jupiter_close_part" => Held { size_e6: 7_340_433_732, entry: 63.790262, collateral: 2_932_113_167, mint },
+            "gmtrade_close_part" => Held { size_e6: 1_394_560_400, entry: 0.774477124, collateral: 11_532_486_019, mint },
+            // The LINK position's size.
+            _ => Held { size_e6: 3_282_316_821, entry: 8., collateral: 1_000_000_000, mint },
+        };
+        let sol_usd = Some(if name.ends_with("_part") { 59.87 } else { 61.7 });
+        (read, Known { position: Some(position), mark: b["quote"]["mark"]["priceUsd"].as_f64(), sol_usd })
+    }
+
+    fn order(read: &mut Summary) -> &mut PerpOrder {
+        read.perp.as_mut().unwrap()
     }
 
     /// What each fixture was asked with.
@@ -545,6 +733,8 @@ mod tests {
             "gmtrade_limit" => (GM_SOL, Limit, Long),
             "jupiter_close" => (JUP_SOL, Close, Long),
             "gmtrade_close" => (GM_LINK, Close, Long),
+            "jupiter_close_part" => (JUP_SOL, Close, Long),
+            "gmtrade_close_part" => (GM_XRP, Close, Short),
             "jupiter_take_profit" | "jupiter_stop_loss" => (JUP_SOL, Tpsl, Long),
             "gmtrade_take_profit" | "gmtrade_stop_loss" => (GM_LINK, Tpsl, Long),
             "gmtrade_update" => (GM_SOL, Update, Long),
@@ -558,20 +748,32 @@ mod tests {
             n => panic!("{n}"),
         };
         let mut a = PerpAsk::new(market, op, side, 100);
-        let (order, _) = fixture(name);
+        let order = fixture(name).0.perp.unwrap();
         match op {
             Open | Limit => {
                 a.collateral_usd = Some(if name == "jupiter_open_funded" { 20. } else { 10. });
                 a.leverage = Some(2.);
+                a.funding_mint = Some("SOL".into());
             }
             Close | Tpsl => {
-                a.close_bps = Some(10_000);
+                a.return_collateral = name.ends_with("_part");
+                a.close_bps = Some(match name {
+                    "jupiter_close_part" => 2_500,
+                    "gmtrade_close_part" => 5_000,
+                    _ => 10_000,
+                });
                 a.position = order.position;
             }
             Update | Cancel => a.order = Some(order.order),
-            Deposit | Withdraw => a.amount_usd = Some(if name == "jupiter_withdraw" { 1. } else { 3. }),
+            Deposit => (a.amount_usd, a.funding_mint) = (Some(3.), Some("SOL".into())),
+            Withdraw => a.amount_usd = Some(1.),
         }
-        a.seen_price = matches!(op, Open | Close).then_some(if market == GM_LINK { 7.9 } else { 61.7 });
+        let screen = match market {
+            GM_LINK => 7.9,
+            GM_XRP => 0.8034,
+            _ => 61.7,
+        };
+        a.seen_price = matches!(op, Open | Close).then_some(screen);
         (a.trigger, a.trigger_price) = match name {
             "jupiter_take_profit" => (Some(Trigger::TakeProfit), Some(200.)),
             "jupiter_stop_loss" => (Some(Trigger::StopLoss), Some(50.)),
@@ -584,9 +786,9 @@ mod tests {
         a
     }
 
-    const EVERY: [&str; 19] = [
+    const EVERY: [&str; 21] = [
         "jupiter_open", "jupiter_open_funded", "gmtrade_open_funded", "gmtrade_limit", "jupiter_close", "gmtrade_close",
-        "jupiter_take_profit", "jupiter_stop_loss", "gmtrade_take_profit", "gmtrade_stop_loss", "gmtrade_update",
+        "jupiter_close_part", "gmtrade_close_part", "jupiter_take_profit", "jupiter_stop_loss", "gmtrade_take_profit", "gmtrade_stop_loss", "gmtrade_update",
         "jupiter_cancel", "jupiter_cancel_sol", "gmtrade_cancel", "gmtrade_cancel_sol", "jupiter_deposit",
         "jupiter_withdraw", "gmtrade_deposit", "gmtrade_withdraw",
     ];
@@ -594,18 +796,18 @@ mod tests {
     #[test]
     fn the_order_asked_for_is_the_one_shown() {
         for name in EVERY {
-            let (order, known) = fixture(name);
-            asked(name).check(&order, known).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (read, known) = fixture(name);
+            asked(name).check(&read, known).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 
     /// `name`'s order against an ask, an order or a fact that `change` made
     /// another: refused, for `words`.
     fn refused(name: &str, words: &str, change: impl FnOnce(&mut PerpAsk, &mut PerpOrder, &mut Known)) {
-        let (mut order, mut known) = fixture(name);
+        let (mut read, mut known) = fixture(name);
         let mut ask = asked(name);
-        change(&mut ask, &mut order, &mut known);
-        let why = ask.check(&order, known).expect_err(name);
+        change(&mut ask, order(&mut read), &mut known);
+        let why = ask.check(&read, known).expect_err(name);
         assert!(why.contains(words), "{name}: {why}");
     }
 
@@ -660,20 +862,126 @@ mod tests {
         refused("jupiter_close", "the whole position, not 25%", |a, _, _| a.close_bps = Some(2_500));
         for name in ["gmtrade_close", "gmtrade_take_profit", "gmtrade_stop_loss"] {
             refused(name, "Its size is", |a, _, _| a.close_bps = Some(2_500));
-            refused(name, "Its size is", |_, _, k| k.position_e6 = Some(3_282_316_821 * 2));
-            refused(name, "was not read", |_, _, k| k.position_e6 = None);
+            refused(name, "Its size is", |_, _, k| k.position.as_mut().unwrap().size_e6 *= 2);
+            refused(name, "was not read", |_, _, k| k.position = None);
         }
         refused("gmtrade_update", "changes the size", |_, o, _| o.size_usd_e6 = 1);
         refused("jupiter_withdraw", "Its collateral out is", |a, _, _| a.amount_usd = Some(2.));
 
         // A part, and its collateral left behind.
         let (mut part, known) = fixture("gmtrade_close");
-        part.size_usd_e6 = 3_282_316_821 / 4;
+        order(&mut part).size_usd_e6 = 3_282_316_821 / 4;
         let mut quarter = asked("gmtrade_close");
         quarter.close_bps = Some(2_500);
         quarter.check(&part, known).unwrap();
-        part.collateral_atoms = 1;
+        order(&mut part).collateral_atoms = 1;
         assert!(quarter.check(&part, known).unwrap_err().contains("takes collateral out"));
+    }
+
+    #[test]
+    fn a_part_closed_gives_back_its_share_less_its_loss() {
+        for name in ["jupiter_close_part", "gmtrade_close_part"] {
+            refused(name, "which nobody asked for", |a, _, _| a.return_collateral = false);
+            refused(name, "was not read", |_, _, k| k.position = None);
+            // A hundredth more or less than the server's, and none.
+            for change in [|v: u64| v + v / 100, |v| v - v / 100, |_| 0] {
+                refused(name, "Its collateral out is", |_, o, _| {
+                    for v in [&mut o.collateral_atoms, &mut o.collateral_usd_e6] {
+                        *v = change(*v);
+                    }
+                });
+            }
+            // Of a position that had lost nothing, the whole share.
+            refused(name, "Its collateral out is", |_, _, k| {
+                k.position.as_mut().unwrap().entry = if name == "jupiter_close_part" { 59. } else { 0.82 };
+            });
+        }
+        // Behind it is another coin than what it pays.
+        refused("gmtrade_close_part", "Its collateral is SOL, not USDC", |_, _, k| k.position.as_mut().unwrap().mint = USDC.parse().ok());
+        refused("gmtrade_close_part", "price is not known", |_, _, k| k.sol_usd = None);
+        // All of it closed gives back all of it, unasked.
+        refused("gmtrade_close", "which nobody asked for", |a, o, _| (a.return_collateral, o.collateral_atoms) = (true, 1));
+
+        // At its trigger, 1,000 dollars opened at 62.5 have lost 200 of the
+        // 300 behind them at 50, and nothing at 200.
+        for (name, share) in [("jupiter_stop_loss", 40_000_000), ("jupiter_take_profit", 120_000_000)] {
+            let (mut read, mut known) = fixture(name);
+            known.position = Some(Held { size_e6: 1_000_000_000, entry: 62.5, collateral: 300_000_000, mint: None });
+            let part = PerpAsk { close_bps: Some(4_000), return_collateral: true, ..asked(name) };
+            for (out, ok) in [(share, true), (share + 10, false), (share - 10, false)] {
+                let o = order(&mut read);
+                (o.entire, o.size_usd_e6, o.collateral_usd_e6) = (false, 400_000_000, out);
+                assert_eq!(part.check(&read, known).is_ok(), ok, "{name}: {out}");
+            }
+        }
+    }
+
+    /// The most and the least atoms of a coin at `price` that are within a
+    /// factor of two of `usd`, less one and plus one.
+    fn limits(usd: f64, price: f64, decimals: i32) -> [(u64, bool); 4] {
+        let atoms = |usd: f64| (usd / price * 10f64.powi(decimals)).round() as u64;
+        let (least, most) = (atoms(usd / 2.), atoms(usd * 2.));
+        [(most - 1, true), (most + 1, false), (least + 1, true), (least - 1, false)]
+    }
+
+    #[test]
+    fn the_collateral_is_worth_the_dollars_asked() {
+        for name in ["jupiter_open", "jupiter_open_funded", "gmtrade_open_funded", "gmtrade_limit", "jupiter_deposit", "gmtrade_deposit", "gmtrade_withdraw"] {
+            let (mut read, mut known) = fixture(name);
+            known.sol_usd = Some(50.);
+            let ask = asked(name);
+            let usd = ask.collateral_usd.or(ask.amount_usd).unwrap();
+            let mint = order(&mut read).mint.clone().unwrap();
+            let (price, decimals) = if mint == USDC { (1., 6) } else { (50., 9) };
+            for (atoms, ok) in limits(usd, price, decimals) {
+                order(&mut read).collateral_atoms = atoms;
+                let said = ask.check(&read, known);
+                assert_eq!(said.is_ok(), ok, "{name}: {atoms} {said:?}");
+                assert!(ok || said.unwrap_err().contains("Its collateral"), "{name}");
+            }
+        }
+        refused("gmtrade_withdraw", "was not read", |_, _, k| k.position = None);
+        refused("gmtrade_withdraw", "Its collateral is", |_, _, k| k.position.as_mut().unwrap().mint = WBTC.parse().ok());
+        refused("gmtrade_limit", "price is not known", |_, _, k| k.sol_usd = None);
+    }
+
+    #[test]
+    fn what_pays_is_the_coin_and_the_dollars_asked() {
+        for name in ["jupiter_open", "jupiter_open_funded", "gmtrade_open_funded", "gmtrade_limit", "jupiter_deposit", "gmtrade_deposit"] {
+            let (mut read, mut known) = fixture(name);
+            known.sol_usd = Some(50.);
+            let ask = asked(name);
+            let usd = ask.collateral_usd.or(ask.amount_usd).unwrap();
+            for (most, ok) in limits(usd, 50., 9) {
+                read.spend_max = most;
+                let said = ask.check(&read, known);
+                assert_eq!(said.is_ok(), ok, "{name}: {most} {said:?}");
+                assert!(ok || said.unwrap_err().contains("Its payment"), "{name}");
+            }
+            refused(name, "Its payment is in SOL, not USDC", |a, _, _| a.funding_mint = Some(USDC.into()));
+        }
+        // Paid with the collateral itself: no swap from another coin.
+        refused("jupiter_open_funded", "Its payment is in SOL, not USDC", |a, _, _| a.funding_mint = None);
+        let (read, known) = fixture("jupiter_open");
+        PerpAsk { funding_mint: None, ..asked("jupiter_open") }.check(&read, known).unwrap();
+    }
+
+    #[test]
+    fn a_coin_is_priced_by_what_the_app_has() {
+        let (mut read, _) = fixture("jupiter_open");
+        let ask = PerpAsk { seen_price: Some(100_000.), ..asked("jupiter_open") };
+        let sol = WSOL.to_string();
+        let o = order(&mut read);
+        assert_eq!(ask.coin_usd(o, Some(&sol), Some(60.)), Some(60.));
+        assert_eq!(ask.coin_usd(o, Some(&sol), None), Some(100_000.), "SOL's own market, on screen");
+        assert_eq!(ask.coin_usd(o, Some(WBTC), Some(60.)), None);
+        for name in ["BTC-PERP", "BTC-PERP · WBTC-USDC"] {
+            o.market.as_mut().unwrap().name = name.into();
+            assert_eq!(ask.coin_usd(o, Some(WBTC), Some(60.)), Some(100_000.));
+            assert_eq!(ask.coin_usd(o, Some(&sol), None), None);
+            assert_eq!(ask.coin_usd(o, Some(USDC), None), Some(1.));
+        }
+        assert_eq!(ask.coin_usd(o, Some(JUP_SOL), Some(60.)), None, "no coin");
     }
 
     #[test]
@@ -697,7 +1005,7 @@ mod tests {
         // A stop loss is without one, or fills at its price.
         refused("gmtrade_stop_loss", "Its price limit is", |_, o, _| o.price_limit_e12 = Some(5_945_554_000_000 * 2));
         let (mut o, known) = fixture("gmtrade_stop_loss");
-        o.price_limit_e12 = Some(5_945_554_000_000 * 995 / 1000);
+        order(&mut o).price_limit_e12 = Some(5_945_554_000_000 * 995 / 1000);
         asked("gmtrade_stop_loss").check(&o, known).unwrap();
 
         // A close's is near the price on screen, when there is one.
@@ -714,22 +1022,37 @@ mod tests {
     }
 
     #[test]
-    fn a_positions_size_is_its_accounts() {
+    fn a_position_is_read_from_its_account() {
         let wallet = Address::new_from_array([7; 32]);
-        let account = |owner: Address, len: usize, owner_at: usize, size_at: usize, size: &[u8]| {
+        let account = |owner: Address, len: usize, fields: &[(usize, &[u8])]| {
             let mut data = vec![0; len];
             data[..8].copy_from_slice(&[0xaa, 0xbc, 0x8f, 0xe4, 0x7a, 0x40, 0xf7, 0xd0]);
-            data[owner_at..owner_at + 32].copy_from_slice(wallet.as_ref());
-            data[size_at..size_at + size.len()].copy_from_slice(size);
+            for (at, field) in fields {
+                data[*at..at + field.len()].copy_from_slice(field);
+            }
             dad_venue::Account { data: data.into(), owner, lamports: 1 }
         };
-        let jup = account(JUPITER_PERPS, 216, 8, 161, &250_341_870u64.to_le_bytes());
-        let gm = account(GMTRADE_STORE, 680, 56, 216, &73_260_471_800_000_000_000_000u128.to_le_bytes());
-        assert_eq!(position_e6(&wallet, &jup), Some(250_341_870));
-        assert_eq!(position_e6(&wallet, &gm), Some(732_604_718));
-        // Another wallet's, another program's, too short.
-        assert_eq!(position_e6(&Address::default(), &jup), None);
-        assert_eq!(position_e6(&wallet, &dad_venue::Account { owner: wallet, ..jup.clone() }), None);
-        assert_eq!(position_e6(&wallet, &dad_venue::Account { data: jup.data[..160].to_vec().into(), ..jup }), None);
+        let (price, size, collateral) = (63_790_262u64.to_le_bytes(), 250_341_870u64.to_le_bytes(), 40_000_000u64.to_le_bytes());
+        let jup = account(JUPITER_PERPS, 216, &[(8, wallet.as_ref()), (153, &price), (161, &size), (169, &collateral)]);
+        let read = Held { size_e6: 250_341_870, entry: 63.790262, collateral: 40_000_000, mint: None };
+        assert_eq!(held(&wallet, &jup), Some(read));
+
+        // 1,000 dollars on 12.5 SOL.
+        let (market, mint): (Address, Address) = (GM_SOL.parse().unwrap(), USDC.parse().unwrap());
+        let (tokens, collateral, size) = (12_500_000_000u128.to_le_bytes(), 300_000_000u128.to_le_bytes(), (1_000 * 10u128.pow(20)).to_le_bytes());
+        let of = |market: &Address| {
+            let fields: [(usize, &[u8]); 6] =
+                [(56, wallet.as_ref()), (88, market.as_ref()), (120, mint.as_ref()), (184, &tokens), (200, &collateral), (216, &size)];
+            account(GMTRADE_STORE, 680, &fields)
+        };
+        let read = Held { size_e6: 1_000_000_000, entry: 80., collateral: 300_000_000, mint: Some(mint) };
+        assert_eq!(held(&wallet, &of(&market)), Some(read));
+
+        // On no market of GMTrade's, another wallet's, another program's, too
+        // short.
+        assert_eq!(held(&wallet, &of(&mint)), None);
+        assert_eq!(held(&Address::default(), &jup), None);
+        assert_eq!(held(&wallet, &dad_venue::Account { owner: wallet, ..jup.clone() }), None);
+        assert_eq!(held(&wallet, &dad_venue::Account { data: jup.data[..160].to_vec().into(), ..jup }), None);
     }
 }

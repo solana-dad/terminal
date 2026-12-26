@@ -350,13 +350,14 @@ impl Desk {
             ));
         }
         let out_usd = sum(|o| o.collateral_usd_e6);
+        let out = if o.action.closes() { "What comes back of the collateral, with the part closed." } else { "Taken out of the position." };
         if out_usd > 0 {
-            sheet = sheet.child(row("Collateral out", usd(out_usd), "Taken out of the position.".into(), false));
+            sheet = sheet.child(row("Collateral out", usd(out_usd), out.into(), false));
         } else if !o.action.takes_collateral() && o.collateral_atoms > 0 {
             sheet = sheet.child(row(
                 "Collateral out",
                 self.perp_amount(o.mint.as_deref(), sum(|o| o.collateral_atoms)),
-                "Taken out of the position.".into(),
+                out.into(),
                 false,
             ));
         }

@@ -500,6 +500,7 @@ impl Desk {
     fn perp_close(&mut self, market: &str, pos: &Position, two: bool, bps: u32, cx: &mut Context<Self>) {
         let mut ask = self.perp_ask(market, PerpOp::Close, pos.side);
         ask.close_bps = Some(bps);
+        ask.return_collateral = bps < 10_000;
         ask.position.clone_from(&pos.account);
         let side = side_label(pos.side).to_lowercase();
         let mut what = if bps >= 10_000 { format!("Close {side}") } else { format!("Close {}% of the {side}", bps / 100) };
@@ -887,7 +888,7 @@ impl Desk {
                 div()
                     .text_size(px(11.5))
                     .text_color(p.faint)
-                    .child("25% and 50% close part of the size and settle its profit or loss: the collateral stays behind the rest."),
+                    .child("25% and 50% close part of the size, and pay out its profit and its share of the collateral, less its loss."),
             );
         }
         let id_tp = market.to_string();

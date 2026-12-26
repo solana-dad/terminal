@@ -821,7 +821,7 @@ mod tests {
     const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
     const WSOL: &str = "So11111111111111111111111111111111111111112";
 
-    /// What `buildPerp` answered, mainnet, 2026-12-25: every operation of both
+    /// What `buildPerp` answered, mainnet, December 2026: every operation of both
     /// venues, with an invented wallet, and the accounts that derive from it,
     /// where the wallets it was asked for were.
     struct Build {
@@ -864,11 +864,13 @@ mod tests {
             ("jupiter_open_funded", Increase),
             ("gmtrade_open_funded", Increase),
             ("jupiter_close", Decrease),
+            ("jupiter_close_part", Decrease),
             ("jupiter_deposit", AddCollateral),
             ("jupiter_withdraw", RemoveCollateral),
             ("jupiter_take_profit", Trigger),
             ("jupiter_stop_loss", Trigger),
             ("gmtrade_close", Decrease),
+            ("gmtrade_close_part", Decrease),
             ("gmtrade_limit", LimitIncrease),
             ("gmtrade_take_profit", TakeProfit),
             ("gmtrade_stop_loss", StopLoss),
@@ -924,6 +926,14 @@ mod tests {
         assert_eq!(o.execution_lamports, 300_000);
         assert_eq!(s.venues.last().map(String::as_str), Some("GMTrade"));
         assert!(s.creates >= 2, "the user and the position prepared, the token accounts created");
+    }
+
+    #[test]
+    fn a_part_closed_says_the_collateral_it_gives_back() {
+        let o = order(&build("jupiter_close_part"));
+        assert_eq!((o.entire, o.size_usd_e6, o.collateral_usd_e6, o.collateral_atoms), (false, 1_835_108_433, 618_519_233, 0));
+        let o = order(&build("gmtrade_close_part"));
+        assert_eq!((o.mint.as_deref(), o.size_usd_e6, o.collateral_atoms, o.collateral_usd_e6), (Some(WSOL), 697_280_200, 5_345_659_320, 0));
     }
 
     #[test]
