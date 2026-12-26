@@ -623,12 +623,6 @@ impl<M: Medium> Vault<M> {
 /// the file is `0600`, its owner's alone. The app's settings, which hold the
 /// solana.dad key, are written the same way.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
-    if unread.contains(path) {
-        keep_beside(path)?;
-        unread.remove(path);
-    }
-    drop(unread);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -644,6 +638,12 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = options.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+    }
+    // Last, so that a write that fails leaves the file where it is.
+    let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if unread.contains(path) {
+        keep_beside(path)?;
+        unread.remove(path);
     }
     fs::rename(&tmp, path)
 }
@@ -707,6 +707,12 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"[]");
         }
         assert_eq!(fs::read(path.with_extension("unread")).unwrap(), b"{\"key\":\"k\"}");
+        // A write that fails (a folder where it writes first) moves nothing.
+        write_private(&path, b"not json").unwrap();
+        assert_eq!(read_private::<Vec<u8>>(&path), none);
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(write_private(&path, b"[]").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
